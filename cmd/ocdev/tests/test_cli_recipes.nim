@@ -87,6 +87,36 @@ proc deviceChanges(calls: seq[JsonNode], instance: string): seq[string] =
     elif call[0].getStr == "export": result.add("export")
     elif call == %*["exec", instance, "--", "bash", "/tmp/provision.sh"]: result.add("provision")
 
+const PortsHeader = "NAME                 SSH      SERVICES        STATUS\n"
+
+proc statusCommand(f: Fixture, args: seq[string], listings = 1, errorCode = ""): string =
+  let path = f.sandbox.home / ".ocdev/ports"
+  let exists = fileExists(path)
+  let contents = if exists: readFile(path) else: ""
+  let before = f.calls().len
+  let r = f.sandbox.run(binary, args)
+  checkpoint("status command " & $args & ": " & r.error)
+  check "private-sentinel" notin r.output & r.error
+  let calls = f.calls()[before .. ^1]
+  check calls.len == listings
+  for call in calls: check call == %*["list", "--format=json"]
+  check fileExists(path) == exists
+  if exists: check readFile(path) == contents
+  if errorCode.len > 0:
+    check r.code != 0
+    check r.output == ""
+    check parseJson(r.error)["error"]["code"].getStr == errorCode
+  else:
+    check r.code == 0
+    check r.error == ""
+  r.output
+
+proc checkFailedDoctor(f: Fixture) =
+  for args in [@["doctor"], @["doctor", "--json"]]:
+    let report = parseJson(f.statusCommand(args))
+    check not report["ok"].getBool
+    check report["checks"].elems[^1] == %*{"id": "incus.metadata_and_ports", "ok": false}
+
 proc liveScript(f: Fixture; script: string; scenario = "success"): RunResult =
   # Bash gets only the utilities it needs and the compiled fake. Never inherit
   # a real Incus command or the caller's client configuration.
@@ -630,6 +660,87 @@ suite "Compiled CLI recipes":
     check found
     discard f.cli(@["create", "other", "--recipe", f.recipe, "--fresh"], ok = false)
     check not readJson(f.state).hasKey("ocdev-other")
+
+  test "ports and doctor share a single listing per command without changing allocations":
+    createDir(s.home / ".ocdev")
+    writeFile(s.home / ".ocdev/ports", "work:2500\ngone:2200\nbase:2210\n")
+    var state = readJson(f.state)
+    state["ocdev-work"] = %*{"name": "ocdev-work", "status": "Stopped"}
+    state["other"] = %*{"name": "other", "status": "Running"}
+    writeJson(f.state, state)
+    check f.statusCommand(@["ports"]) == PortsHeader &
+      "work                 2500     2600-2609       STOPPED\n" &
+      "gone                 2200     2300-2309       DELETED\n" &
+      "base                 2210     2310-2319       RUNNING\n"
+    check parseJson(f.statusCommand(@["ports", "--json"])) == %*[
+      {"name": "work", "ssh_port": 2500, "service_start": 2600, "service_end": 2609, "status": "Stopped"},
+      {"name": "gone", "ssh_port": 2200, "service_start": 2300, "service_end": 2309, "status": "Missing"},
+      {"name": "base", "ssh_port": 2210, "service_start": 2310, "service_end": 2319, "status": "Running"}]
+    for args in [@["doctor"], @["doctor", "--json"]]:
+      let report = parseJson(f.statusCommand(args))
+      check not report["ok"].getBool
+      check report["checks"][1] == %*{"id": "incus.connection", "ok": true, "instance_count": 3}
+      check report["checks"][2] == %*{"id": "ports.allocations", "ok": false, "missing_instances": ["gone"]}
+
+  test "empty allocations skip human queries and JSON reads do not create state":
+    let dir = s.home / ".ocdev"
+    for present in [false, true]:
+      if present:
+        createDir(dir)
+        writeFile(dir / "ports", "")
+        if fileExists(dir / ".lock"): removeFile(dir / ".lock")
+      check parseJson(f.statusCommand(@["ports", "--json"])) == newJArray()
+      let report = parseJson(f.statusCommand(@["doctor", "--json"]))
+      check report["ok"].getBool
+      check report["checks"][2]["missing_instances"] == newJArray()
+      check dirExists(dir) == present
+      check not pathExists(dir / ".lock")
+      check f.statusCommand(@["ports"], listings = 0) == PortsHeader
+
+  test "malformed ports are skipped by the table and rejected by strict readers":
+    let dir = s.home / ".ocdev"
+    createDir(dir)
+    writeFile(dir / "ports", "bad:not-a-number\n")
+    check f.statusCommand(@["ports"], listings = 0) == PortsHeader
+    writeFile(dir / "ports", "bad:not-a-number\nbase:2200\n")
+    check f.statusCommand(@["ports"]) == PortsHeader & "base                 2200     2300-2309       RUNNING\n"
+    discard f.statusCommand(@["ports", "--json"], errorCode = "ports.invalid_state")
+    f.checkFailedDoctor()
+
+  test "query failures and invalid metadata are sanitized and never retried per row":
+    createDir(s.home / ".ocdev")
+    writeFile(s.home / ".ocdev/ports", "base:2200\nother:2210\n")
+    for (mode, code) in [("failed", "incus.query_failed"), ("invalid", "incus.invalid_metadata")]:
+      s.env["BAD_METADATA"] = mode
+      check f.statusCommand(@["ports"]) == PortsHeader &
+        "base                 2200     2300-2309       DELETED\n" &
+        "other                2210     2310-2319       DELETED\n"
+      discard f.statusCommand(@["ports", "--json"], errorCode = code)
+      f.checkFailedDoctor()
+
+  test "human ports releases its lock before querying and refreshes the next listing":
+    let dir = s.home / ".ocdev"
+    createDir(dir)
+    writeFile(dir / "ports", "base:2200\n")
+    writeFile(s.home / "pause-list", "")
+    let before = f.calls().len
+    let child = s.start(binary, @["ports"])
+    try:
+      require waitForPath(s.home / "list-waiting")
+      let fd = acquireLock(dir / ".lock")
+      releaseLock(fd)
+    finally:
+      writeFile(s.home / "list-release", "")
+    let completed = child.finish()
+    check completed.code == 0
+    check completed.output.endsWith("RUNNING\n")
+    check f.calls()[before .. ^1] == @[%*["list", "--format=json"]]
+    check readFile(dir / "ports") == "base:2200\n"
+    removeFile(s.home / "pause-list")
+    var state = readJson(f.state)
+    state["ocdev-base"]["status"] = %"Stopped"
+    writeJson(f.state, state)
+    check f.statusCommand(@["ports"]).endsWith("STOPPED\n")
 
   test "empty JSON reads do not initialize":
     check f.cli(@["recipe", "list"]) == newJArray()

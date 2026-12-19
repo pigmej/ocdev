@@ -1,5 +1,5 @@
 ## Public, secret-minimizing CLI projections and legacy output isolation.
-import std/[os, osproc, json, strutils, posix]
+import std/[os, osproc, json, strutils, posix, tables]
 import config, ports, container
 
 proc captureLegacy*(body: proc(): int {.closure.}): int =
@@ -67,9 +67,15 @@ proc plainInspect*(name: string): JsonNode =
       return
   raise newException(ValueError, "environment.not_found")
 
-proc portRows*(): JsonNode =
-  result = newJArray()
+proc queryStatuses*(): tuple[byName: Table[string, string], count: int] =
+  ## One validated listing per invocation, including unmanaged instances.
   let instances = queryInstances()
+  result.count = instances.len
+  for item in instances:
+    result.byName[item["name"].getStr()] = item["status"].getStr()
+
+proc portRows(statuses: Table[string, string]): JsonNode =
+  result = newJArray()
   if not fileExists(PortsFile): return
   for line in readFile(PortsFile).splitLines():
     if line.len == 0: continue
@@ -81,12 +87,13 @@ proc portRows*(): JsonNode =
     requireName(parts[0])
     if port < 1 or getServicePortBase(port) + ServicePortsCount - 1 > 65535:
       raise newException(ValueError, "ports.invalid_state")
-    var status = "Missing"
-    for item in instances:
-      if item["name"].getStr() == ContainerPrefix & parts[0]: status = item["status"].getStr()
+    let status = statuses.getOrDefault(ContainerPrefix & parts[0], "Missing")
     result.add(%*{"name": parts[0], "ssh_port": port,
       "service_start": getServicePortBase(port),
       "service_end": getServicePortBase(port) + ServicePortsCount - 1, "status": status})
+
+proc portRows*(): JsonNode =
+  portRows(queryStatuses().byName)
 
 proc bindingRows*(name = ""): JsonNode =
   if name.len > 0: requireName(name)
@@ -126,9 +133,9 @@ proc doctorResult*(): JsonNode =
   var healthy = installed
   if installed:
     try:
-      let instances = queryInstances()
-      checks.add(%*{"id": "incus.connection", "ok": true, "instance_count": instances.len})
-      let allocations = portRows()
+      let instances = queryStatuses()
+      checks.add(%*{"id": "incus.connection", "ok": true, "instance_count": instances.count})
+      let allocations = portRows(instances.byName)
       var stale = newJArray()
       for item in allocations:
         if item["status"].getStr() == "Missing": stale.add(item["name"])

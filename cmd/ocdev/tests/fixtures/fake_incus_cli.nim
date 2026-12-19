@@ -19,6 +19,8 @@ proc main() =
   # Pause before taking the backend lock so other CLI processes can query state.
   if a[0] == "copy" and getEnv("WAIT_COPY") == "1":
     barrier("copy-waiting", "copy-release")
+  if a == @["list", "--format=json"] and fileExists(root / "pause-list"):
+    barrier("list-waiting", "list-release")
   if a[0] == "list" and getEnv("WAIT_ABSENCE") == "1" and fileExists(root / "cleanup-deleted"):
     barrier("cleanup-waiting", "cleanup-release")
   let fd = posix.open((root / "backend.lock").cstring, O_WRONLY or O_CREAT, Mode(0o600))
@@ -39,6 +41,9 @@ proc main() =
     doAssert a[1] == "get-current"
     echo "ocdev-test-cli"
   of "list":
+    if getEnv("BAD_METADATA") == "invalid":
+      echo %*[{"name": "private-sentinel", "status": 7}]
+      return
     if getEnv("BAD_METADATA").len > 0:
       echo "private-sentinel"
       quit(1)

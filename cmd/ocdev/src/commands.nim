@@ -1,6 +1,7 @@
 ## Command implementations for ocdev
-import std/[os, osproc, strutils, strformat, posix, json, tempfiles]
+import std/[os, osproc, strutils, strformat, posix, json, tempfiles, tables]
 import config, output, container, ports, devices, profile, provision, postinstall
+from automation import queryStatuses
 
 const
   MinPort = 1
@@ -695,36 +696,31 @@ proc cmdPorts*(): int =
   
   echo "NAME".alignLeft(20) & " " & "SSH".alignLeft(8) & " " & "SERVICES".alignLeft(15) & " STATUS"
   
-  # Use shared lock for consistent read
-  withLock[void](exclusive = false) do ():
-    if not fileExists(PortsFile):
-      return
-    
+  # Snapshot the usable rows under the shared lock. Incus can take much longer.
+  let rows = withLock(exclusive = false) do -> seq[tuple[name: string, port: int]]:
+    if not fileExists(PortsFile): return
     for line in lines(PortsFile):
       let parts = line.strip().split(':')
-      if parts.len < 2:
-        continue
-      
-      let name = parts[0]
+      if parts.len < 2: continue
       let port = try: parseInt(parts[1]) except ValueError: 0
-      if port == 0:
-        continue
-      
-      var status: string
-      
-      if not containerExists(name):
-        status = "DELETED"
-      elif containerRunning(name):
-        status = "RUNNING"
-      else:
-        status = "STOPPED"
-      
-      let serviceBase = getServicePortBase(port)
-      let serviceEnd = serviceBase + ServicePortsCount - 1
-      let services = fmt"{serviceBase}-{serviceEnd}"
-      
-      echo name.alignLeft(20) & " " & ($port).alignLeft(8) & " " & services.alignLeft(15) & " " & status
-  
+      if port != 0: result.add((parts[0], port))
+  if rows.len == 0: return ord(ecSuccess)
+
+  let statuses = try:
+    queryStatuses().byName
+  except IOError:
+    # Historically a failed lookup displayed DELETED in the human table.
+    initTable[string, string]()
+  for (name, port) in rows:
+    let fullName = ContainerPrefix & name
+    let status =
+      if not statuses.hasKey(fullName): "DELETED"
+      elif statuses[fullName].toUpperAscii() == "RUNNING": "RUNNING"
+      else: "STOPPED"
+    let serviceBase = getServicePortBase(port)
+    let services = fmt"{serviceBase}-{serviceBase + ServicePortsCount - 1}"
+    echo name.alignLeft(20) & " " & ($port).alignLeft(8) & " " & services.alignLeft(15) & " " & status
+
   result = ord(ecSuccess)
 
 proc cmdBind*(name: string, port = "", list = false): int =
