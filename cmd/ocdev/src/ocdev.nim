@@ -90,7 +90,7 @@ when isMainModule:
        "port": "Host port to unbind"
      }],
     [cmdRebind, cmdName = "rebind",
-     doc = "Move a port binding to a different container",
+     doc = "Move a dynamic binding or change its guest port",
      short = {"name": 'n', "port": 'p', "version": '\0'},
      help = {
        "version": noVer,

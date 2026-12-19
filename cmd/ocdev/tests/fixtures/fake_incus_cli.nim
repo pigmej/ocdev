@@ -38,6 +38,7 @@ proc main() =
   template save() = writeFile(root / "backend.json", $state)
   let live = getEnv("FAKE_LIVE")
   let exportCase = if fileExists(root / "export-case"): readFile(root / "export-case") else: ""
+  let moveCase = if fileExists(root / "move-case"): readFile(root / "move-case") else: ""
   case a[0]
   of "remote":
     doAssert a[1] == "get-default"
@@ -46,6 +47,13 @@ proc main() =
     doAssert a[1] == "get-current"
     echo "ocdev-test-cli"
   of "list":
+    if moveCase == "lost-inventory" and fileExists(root / "add-attempted"):
+      quit("private-sentinel", 1)
+    if moveCase == "target-replaced" and a == @["list", "--format=json"]:
+      if fileExists(root / "first-discovery"):
+        state["ocdev-base"]["config"]["volatile.uuid"] = %"replacement"
+        save()
+      writeFile(root / "first-discovery", "")
     if getEnv("BAD_METADATA") == "empty-name":
       echo %*[{"name": "", "status": "Running"}]
       return
@@ -67,7 +75,11 @@ proc main() =
       for name, _ in state: echo name
     else:
       var rows = newJArray()
-      for _, item in state: rows.add(item)
+      for _, item in state:
+        let row = item.copy()
+        if not row.hasKey("devices") and row.hasKey("expanded_devices"):
+          row["devices"] = row["expanded_devices"].copy()
+        rows.add(row)
       if live == "inspect-mismatch" and "--all-projects" in a and rows.len == 1:
         rows[0]["config"]["volatile.uuid"] = %"wrong-inventory-uuid"
       echo rows
@@ -174,23 +186,42 @@ proc main() =
       if devices.hasKey(a[4]) and devices[a[4]].hasKey(a[5]): echo devices[a[4]][a[5]].getStr
       else: echo ""
     of "remove":
-      if exportCase == "remove-failed": quit("private-sentinel", 7)
+      if exportCase == "remove-failed" or moveCase == "remove-failed": quit("private-sentinel", 7)
       if exportCase != "ignored":
         devices.delete(a[4])
         if state[a[3]].hasKey("devices"): state[a[3]]["devices"].delete(a[4])
       if exportCase == "replaced":
         state[a[3]]["config"]["volatile.uuid"] = %"another-owner"
+      if moveCase == "target-after-remove":
+        state["ocdev-base"]["config"]["volatile.uuid"] = %"replacement"
       save()
     of "add":
       if fileExists(root / "fail-first-proxy") and a[4] == "ssh-proxy":
         removeFile(root / "fail-first-proxy")
         quit(1)
       if live == "occupied" and a[4].startsWith("dyn-"): quit(1)
+      if moveCase != "" and a[4].startsWith("dyn-"):
+        let attempted = root / "add-attempted"
+        if not fileExists(attempted):
+          writeFile(attempted, "")
+          if moveCase == "owner-replaced":
+            state["ocdev-demo"]["config"]["volatile.uuid"] = %"replacement"
+            save()
+          if moveCase == "claimed":
+            let host = parseInt(a[4][4 .. ^1])
+            state["other"]["expanded_devices"]["custom"] = %*{"type": "proxy",
+              "listen": "tcp:0.0.0.0:" & $(host - 1) & "-" & $(host + 1), "connect": "tcp:127.0.0.1:8000-8002"}
+            save()
+          if moveCase notin ["wrong-target", "target-after-remove"]: quit("private-sentinel", 7)
+        elif moveCase == "restore-failed": quit("private-sentinel", 7)
       let device = %*{"type": a[5]}
       for arg in a[6 .. ^1]:
         let pair = arg.split('=', 1)
         device[pair[0]] = %pair[1]
+      if moveCase in ["wrong-target", "wrong-restore"]: device["connect"] = %"tcp:127.0.0.1:99"
+      if devices.hasKey(a[4]): quit("private-sentinel", 7)
       devices[a[4]] = device
+      if state[a[3]].hasKey("devices"): state[a[3]]["devices"][a[4]] = device
       save()
     else: quit(99)
   of "exec":

@@ -116,13 +116,21 @@ Run `ocdev bindings --json` to see dynamic bindings, even on stopped
 instances. To see the separate SSH and service ports, run
 `ocdev ports --json`.
 
-If `rebind` fails, the original owner can lose its binding. Run
-`ocdev bind --name=demo --list` for each environment. Replace the example
-name with the old and new names in turn.
+After a failed `rebind`, read the message or the JSON `error.code`.
+The command returns a failure even if it recovers the original proxy.
 
-If you cannot identify the original owner and mapping, leave the port
-alone. Otherwise, make sure that the port is free. Restore only the
-original mapping with [`bind`](commands.md#reach-an-app-from-the-host).
+| Result | What to do |
+| --- | --- |
+| `ports.rebind_unchanged` | The original mapping is still in place. Check why Incus refused the move. |
+| `ports.rebind_restored` | ocdev restored and verified the original settings. Check the target before you retry. |
+| `ports.rebind_unresolved` | ocdev could not verify the final mapping. Inspect both instances and the host listener before making changes. |
+
+Compare `ocdev inspect NAME --json` and `ocdev bind --name=NAME --list`
+for the old and new names. Check custom and inherited proxies in Incus too.
+If an instance ID changed or another device claims the port, leave that
+device alone. Restore the original settings manually only after you confirm
+the owner and the port is free. A plain `bind` recreates the port numbers
+and can omit custom proxy settings.
 
 If the host uses UFW, run `sudo ufw status numbered` to see the active
 rules. Compare them with the listening ports and intended interfaces.

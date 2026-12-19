@@ -64,6 +64,17 @@ func standardProxyNames*(): seq[string] =
   result = @[SshProxy]
   for i in 0 ..< ServicePortsCount: result.add(serviceProxy(i))
 
+iterator tcpPortRanges*(listen: string): tuple[first, last: int] =
+  ## Incus supports a comma-separated mix of ports and inclusive ranges.
+  if listen.startsWith("tcp:"):
+    for part in listen.split(':')[^1].split(','):
+      let limits = part.split('-')
+      let first = parseInt(limits[0])
+      let last = if limits.len == 2: parseInt(limits[1]) else: first
+      if limits.len > 2 or first < 1 or last > 65535 or last < first:
+        raise newException(ValueError, "Invalid proxy port metadata")
+      yield (first, last)
+
 proc addProxy(containerName, device: string, hostPort, guestPort: int): int =
   execCmd(fmt"incus config device add {quoteShell(containerName)} {device} proxy " &
           fmt"listen=tcp:0.0.0.0:{hostPort} connect=tcp:127.0.0.1:{guestPort} bind=host")

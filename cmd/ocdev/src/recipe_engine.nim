@@ -8,6 +8,9 @@ type EngineError* = object of CatchableError
   operationId*: string
   exitCode*: int
 
+# Only explicitly safe, application-authored messages may cross the CLI boundary.
+type PublicOperationError* = object of EngineError
+
 proc flock(fd: cint; operation: cint): cint {.importc, header: "<sys/file.h>".}
 
 proc token(): string =
@@ -126,11 +129,16 @@ proc operation(name, kind: string; body: proc(op: JsonNode): JsonNode {.closure.
     if result.kind == JObject: result["operationId"] = op["id"]
   except CatchableError as cause:
     op["errorCode"] = %("recipe." & kind & ".failed")
+    if cause of PublicOperationError:
+      let reported = cast[ref PublicOperationError](cause)
+      reported.operationId = op["id"].getStr
+      op["errorCode"] = %reported.code
     op["status"] = %"failed"
     op["finishedAt"] = %($now().utc)
     for step in op["steps"]:
       if step["status"].getStr == "running": step["status"] = %"failed"
     record(op)
+    if cause of PublicOperationError: raise
     let error = newException(EngineError, "Recipe " & kind & " failed; operation ID: " & op["id"].getStr)
     error.code = "recipe." & kind & ".failed"
     error.operationId = op["id"].getStr

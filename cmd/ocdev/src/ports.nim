@@ -69,7 +69,7 @@ proc writeAllocations(content: string) =
   finally:
     if fileExists(path): removeFile(path)
 
-proc portListening(port: int): bool =
+proc portListening*(port: int): bool =
   # An IPv6-only listener may not prevent binding an IPv4 test socket.
   for path in ["/proc/net/tcp", "/proc/net/tcp6"]:
     if fileExists(path):

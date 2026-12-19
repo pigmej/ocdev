@@ -235,12 +235,16 @@ On the Incus host, open `http://localhost:8080` to reach the app.
 To remove the mapping, give `unbind` only the host port, as in
 `ocdev unbind --name=demo --port=8080`.
 
-If you want to move a binding, plan for a possible interruption.
-ocdev removes the old binding first. If it cannot add the new one, the
-port can remain unbound. To move this binding to another environment,
-run `ocdev rebind --name=other --port=3000:8080`. If the move fails,
-[inspect both environments](troubleshooting.md#binding-failed) before you
-try again.
+To move the binding, run `ocdev rebind --name=other --port=3000:8080`.
+You can also change the guest port on the same environment. An exact match
+leaves the proxy alone. A move can briefly interrupt connections while
+ocdev removes the old proxy and adds the new one.
+
+ocdev checks both instance IDs and the complete original proxy. If the
+move fails, it tries to restore the original settings while the old owner
+still matches and the host port is free. A failed move returns a nonzero
+exit status even if recovery succeeds. Read the
+[recovery result](troubleshooting.md#binding-failed) before you retry.
 
 ## Stop, start or delete
 

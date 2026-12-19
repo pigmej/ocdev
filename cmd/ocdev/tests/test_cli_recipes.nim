@@ -1,5 +1,6 @@
 ## Black-box CLI tests; only the compiled fixture is on PATH.
 import std/[os, json, strutils, unittest, posix, sequtils]
+import std/net as net
 import test_support
 
 disableParamFiltering()
@@ -78,6 +79,41 @@ proc expectedProxies(ssh: int): JsonNode =
     let target = if i < 0: 22 else: port
     result[name] = %*{"type": "proxy", "listen": "tcp:0.0.0.0:" & $port,
       "connect": "tcp:127.0.0.1:" & $target, "bind": "host"}
+
+# The real availability check must not depend on a developer's port 8080.
+let moveHost = block:
+  let sock = net.newSocket()
+  defer: sock.close()
+  sock.bindAddr(net.Port(0), "127.0.0.1")
+  $sock.getLocalAddr()[1]
+let moveKey = "dyn-" & moveHost
+
+proc bindingFixture(f: Fixture): JsonNode =
+  let home = f.sandbox.home
+  createDir(home / ".ocdev/environments")
+  writeFile(home / ".ocdev/ports", "base:2200\ndemo:2210\n")
+  result = readJson(f.state)
+  result["ocdev-base"]["expanded_devices"] = expectedProxies(2200)
+  result["ocdev-demo"] = %*{"name": "ocdev-demo", "status": "Stopped",
+    "config": {"volatile.uuid": "demo-uuid"}, "expanded_devices": expectedProxies(2210)}
+  let original = result["ocdev-demo"]["expanded_devices"]
+  original[moveKey] = %*{"type": "proxy", "listen": "tcp:0.0.0.0:" & moveHost,
+    "connect": "tcp:127.0.0.1:3000", "bind": "host", "security.uid": "1010", "proxy_protocol": "true"}
+  original["host-ssh"] = expectedDisk("/private-sentinel", ".ssh")
+  original["dyn-8030"] = %*{"type": "proxy", "listen": "tcp:0.0.0.0:8030", "connect": "tcp:127.0.0.1:3001"}
+  result["other"] = %*{"name": "other", "status": "Stopped", "expanded_devices": {}}
+  writeJson(f.state, result)
+
+proc moveChanges(f: Fixture, offset: int): seq[string] =
+  for call in f.calls()[offset .. ^1]:
+    let a = call.to(seq[string])
+    if a[0] == "list": continue
+    require a[0 .. 1] == @["config", "device"]
+    check a[2] in ["remove", "add"]
+    check a[3] in ["ocdev-demo", "ocdev-base"]
+    check a[4] == moveKey
+    result.add(a[2] & " " & a[3])
+  check readFile(f.sandbox.home / ".ocdev/ports") == "base:2200\ndemo:2210\n"
 
 proc deviceChanges(calls: seq[JsonNode], instance: string): seq[string] =
   for call in calls:
@@ -526,21 +562,21 @@ suite "Compiled CLI recipes":
 
   test "rebind locks its source even when the destination is not recipe managed":
     discard f.create()
-    discard f.cli(@["bind", "demo", "3000:8080"])
+    discard f.cli(@["bind", "demo", "3000:" & moveHost])
     let fd = acquireLock(s.home / ".ocdev/environments/demo.lock")
     try:
       for jsonMode in [false, true]:
-        discard f.cli(@["rebind", "base", "8080"], ok = false, jsonMode = jsonMode)
-        check readJson(f.state)["ocdev-demo"]["expanded_devices"].hasKey("dyn-8080")
-        check not readJson(f.state)["ocdev-base"]["expanded_devices"].hasKey("dyn-8080")
+        discard f.cli(@["rebind", "base", moveHost], ok = false, jsonMode = jsonMode)
+        check readJson(f.state)["ocdev-demo"]["expanded_devices"].hasKey(moveKey)
+        check not readJson(f.state)["ocdev-base"]["expanded_devices"].hasKey(moveKey)
     finally: releaseLock(fd)
-    discard f.cli(@["rebind", "base", "8080"])
-    check not readJson(f.state)["ocdev-demo"]["expanded_devices"].hasKey("dyn-8080")
-    check readJson(f.state)["ocdev-base"]["expanded_devices"].hasKey("dyn-8080")
-    let human = s.run(binary, @["rebind", "demo", "8080"])
+    discard f.cli(@["rebind", "base", moveHost])
+    check not readJson(f.state)["ocdev-demo"]["expanded_devices"].hasKey(moveKey)
+    check readJson(f.state)["ocdev-base"]["expanded_devices"].hasKey(moveKey)
+    let human = s.run(binary, @["rebind", "demo", moveHost])
     check human.code == 0
     check "[INFO]" in human.error # Preserve the legacy human progress channel.
-    check readJson(f.state)["ocdev-demo"]["expanded_devices"].hasKey("dyn-8080")
+    check readJson(f.state)["ocdev-demo"]["expanded_devices"].hasKey(moveKey)
 
   test "rebind rejects replacement source UUID and owner changes":
     discard f.create()
@@ -560,6 +596,133 @@ suite "Compiled CLI recipes":
     # not remove that new owner's device without holding/revalidating its lock.
     check readJson(f.state)["ocdev-base"]["expanded_devices"].hasKey("dyn-8080")
     for call in f.calls()[before .. ^1]: check call[0].getStr == "list"
+
+  test "rebind verifies exact requests, changed guest ports and cross-instance moves":
+    var expected = f.bindingFixture()
+    let target = expected["ocdev-base"]["expanded_devices"]
+    let old = expected["ocdev-demo"]["expanded_devices"]
+    let proxy = old[moveKey]
+    let same = f.cli(@["rebind", "demo", "3000:" & moveHost])
+    check same["container_port"].getInt == 3000 and same["host_port"].getInt == parseInt(moveHost)
+    check f.moveChanges(0).len == 0
+    check readJson(f.state) == expected
+    let before = f.calls().len
+    let change = f.cli(@["rebind", "--name=demo", "--port=3002:" & moveHost])
+    check change["action"].getStr == "rebind" and change["status"].getStr == "completed"
+    check change["container_port"].getInt == 3002
+    proxy["connect"] = %"tcp:127.0.0.1:3002"
+    check readJson(f.state) == expected
+    check f.moveChanges(before) == @["remove ocdev-demo", "add ocdev-demo"]
+    let offset = f.calls().len
+    let moved = f.cli(@["rebind", "base", moveHost])
+    check moved["name"].getStr == "base" and moved["operationId"].getStr.len > 0
+    target[moveKey] = proxy
+    proxy["connect"] = %("tcp:127.0.0.1:" & moveHost)
+    old.delete(moveKey)
+    check readJson(f.state) == expected
+    check f.moveChanges(offset) == @["remove ocdev-demo", "add ocdev-base"]
+
+  test "rebind protects a stopped owner's port when a host process is listening":
+    let original = f.bindingFixture()
+    let sock = net.newSocket()
+    defer: sock.close()
+    sock.bindAddr(net.Port(parseInt(moveHost)), "127.0.0.1")
+    sock.listen()
+    let err = f.cli(@["rebind", "base", moveHost], ok = false)
+    check err["error"]["code"].getStr == "ports.rebind_unchanged"
+    check readJson(f.state) == original
+    check f.moveChanges(0).len == 0
+
+  test "rebind on a free port still creates and verifies one requested proxy":
+    let expected = f.bindingFixture()
+    expected["ocdev-demo"]["expanded_devices"].delete(moveKey)
+    writeJson(f.state, expected)
+    discard f.cli(@["rebind", "base", "1234:" & moveHost])
+    expected["ocdev-base"]["expanded_devices"][moveKey] = %*{"type": "proxy", "bind": "host",
+      "listen": "tcp:0.0.0.0:" & moveHost, "connect": "tcp:127.0.0.1:1234"}
+    check readJson(f.state) == expected
+    check f.moveChanges(0) == @["add ocdev-base"]
+
+  test "failed moves report unchanged or restore the complete original device in both modes":
+    let original = f.bindingFixture()
+    for jsonMode in [false, true]:
+      for scenario in ["remove-failed", "add-failed", "target-after-remove", "same-owner"]:
+        checkpoint(scenario)
+        writeJson(f.state, original)
+        removeFile(s.home / "add-attempted")
+        writeFile(s.home / "move-case", scenario)
+        let target = if scenario == "same-owner": "demo" else: "base"
+        let offset = f.calls().len
+        let err = f.cli(@["rebind", target, "5555:" & moveHost], ok = false, jsonMode = jsonMode)
+        let unchanged = scenario == "remove-failed"
+        let status = if unchanged: "unchanged" else: "restored"
+        if jsonMode:
+          check err["error"]["code"].getStr == "ports.rebind_" & status
+          check status in err["error"]["message"].getStr
+          let id = err["error"]["operationId"].getStr
+          let record = readJson(s.home / ".ocdev/runs" / (id & ".json"))
+          check record["errorCode"] == err["error"]["code"]
+          check record["status"].getStr == "failed"
+        else: check status in err.getStr
+        let expected = original.copy()
+        if scenario == "target-after-remove": expected["ocdev-base"]["config"]["volatile.uuid"] = %"replacement"
+        check readJson(f.state) == expected
+        var commands = @["remove ocdev-demo"]
+        if scenario in ["add-failed", "same-owner"]: commands.add("add ocdev-" & target)
+        if not unchanged: commands.add("add ocdev-demo")
+        check f.moveChanges(offset) == commands
+
+  test "unsafe or unverifiable recovery is unresolved and never displaces a competing owner":
+    let original = f.bindingFixture()
+    for jsonMode in [false, true]:
+      for scenario in ["owner-replaced", "claimed", "lost-inventory", "restore-failed", "wrong-restore", "wrong-target"]:
+        checkpoint(scenario)
+        writeJson(f.state, original)
+        removeFile(s.home / "add-attempted")
+        writeFile(s.home / "move-case", scenario)
+        let offset = f.calls().len
+        let err = f.cli(@["rebind", "base", "5555:" & moveHost], ok = false, jsonMode = jsonMode)
+        if jsonMode:
+          check err["error"]["code"].getStr == "ports.rebind_unresolved"
+          check "unresolved" in err["error"]["message"].getStr
+        else: check "unresolved" in err.getStr
+        var commands = @["remove ocdev-demo", "add ocdev-base"]
+        if scenario in ["restore-failed", "wrong-restore"]: commands.add("add ocdev-demo")
+        check f.moveChanges(offset) == commands
+        let after = readJson(f.state)
+        if scenario == "claimed": check after["other"]["expanded_devices"].hasKey("custom")
+        if scenario == "owner-replaced": check after["ocdev-demo"]["config"]["volatile.uuid"].getStr == "replacement"
+        for full in ["ocdev-base", "ocdev-demo"]:
+          check after[full]["status"] == original[full]["status"]
+          let remaining = after[full]["expanded_devices"]
+          if remaining.hasKey(moveKey): remaining.delete(moveKey)
+          let expected = original[full]["expanded_devices"].copy()
+          if expected.hasKey(moveKey): expected.delete(moveKey)
+          check remaining == expected
+
+  test "rebind refuses ambiguous and inherited proxies, changed identities and a held target lock":
+    let original = f.bindingFixture()
+    for scenario in ["ambiguous", "inherited", "wrong-listen", "target-locked", "target-replaced"]:
+      checkpoint(scenario)
+      let state = original.copy()
+      let owner = state["ocdev-demo"]
+      let proxy = owner["expanded_devices"][moveKey]
+      var fd = -1.cint
+      case scenario
+      of "ambiguous": state["ocdev-base"]["expanded_devices"][moveKey] = proxy
+      of "inherited": owner["devices"] = newJObject()
+      of "wrong-listen": proxy["listen"] = %"tcp:0.0.0.0:8010"
+      of "target-locked": fd = acquireLock(s.home / ".ocdev/environments/base.lock")
+      else: discard
+      writeFile(s.home / "move-case", scenario)
+      writeJson(f.state, state)
+      let offset = f.calls().len
+      try: discard f.cli(@["rebind", "base", moveHost], ok = false)
+      finally:
+        if fd >= 0: releaseLock(fd)
+      if scenario == "target-replaced": state["ocdev-base"]["config"]["volatile.uuid"] = %"replacement"
+      check readJson(f.state) == state
+      check f.moveChanges(offset).len == 0
 
   test "failed recipe creation cannot release a concurrent plain creator reservation":
     s.env["WAIT_COPY"] = "1"
