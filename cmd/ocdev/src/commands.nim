@@ -1,20 +1,10 @@
 ## Command implementations for ocdev
 import std/[os, osproc, strutils, strformat, posix, json, tempfiles]
-import config, output, container, ports, profile, provision, postinstall
+import config, output, container, ports, devices, profile, provision, postinstall
 
 const
   MinPort = 1
   MaxPort = 65535
-
-proc deviceExists(containerName, deviceName: string): bool =
-  ## Check if a device exists on a container
-  let (output, exitCode) = execCmdEx(fmt"incus config device list {containerName}")
-  if exitCode != 0:
-    return false
-  for line in output.strip().splitLines():
-    if line.strip() == deviceName:
-      return true
-  return false
 
 proc parsePortArg*(portArg: string): tuple[containerPort, hostPort: int, valid: bool, errMsg: string] =
   ## Parse port argument: "PORT" or "CONTAINER_PORT:HOST_PORT"
@@ -73,45 +63,6 @@ func resolveCreateSource*(fromSnapshot, `from`: string, fresh: bool,
     raise newException(ValueError, "Invalid snapshot format. Use container/snapshot (e.g., mycontainer/initial)")
   LiveClone(container: parts[0])
 
-const
-  DynDevicePrefix = "dyn-"
-  TcpConnectPrefix = "tcp:127.0.0.1:"
-
-proc getDynamicBindings(containerName: string): seq[tuple[hostPort, containerPort: int]] =
-  ## Get all dynamic port bindings (dyn-* devices) for a container
-  var bindings: seq[tuple[hostPort, containerPort: int]] = @[]
-  
-  let (deviceList, exitCode) = execCmdEx(fmt"incus config device list {containerName}")
-  if exitCode != 0:
-    return bindings
-  
-  for line in deviceList.strip().splitLines():
-    let deviceName = line.strip()
-    if deviceName.startsWith(DynDevicePrefix):
-      # Extract host port from device name
-      let hostPortStr = deviceName[DynDevicePrefix.len..^1]
-      let hostPort = try: parseInt(hostPortStr) except ValueError: -1
-      if hostPort < 0:
-        warn(fmt"Skipping malformed dynamic binding device: {deviceName}")
-        continue
-      if hostPort > 0:
-        # Get device details to find container port
-        let (deviceInfo, _) = execCmdEx(fmt"incus config device get {containerName} {deviceName} connect")
-        # Format: tcp:127.0.0.1:<port>
-        let connectStr = deviceInfo.strip()
-        if connectStr.startsWith(TcpConnectPrefix):
-          let containerPortStr = connectStr[TcpConnectPrefix.len..^1]
-          let containerPort = try: parseInt(containerPortStr) except ValueError: -1
-          if containerPort < 0:
-            warn(fmt"Skipping malformed container port in {deviceName}: {connectStr}")
-            continue
-          if containerPort > 0:
-            bindings.add((hostPort, containerPort))
-        else:
-          warn(fmt"Unexpected connect format for {deviceName}: {connectStr}")
-  
-  result = bindings
-
 proc findPortBinding(hostPort: int): string =
   ## Find which container (if any) has a specific host port dynamically bound.
   ## Returns full container name (with prefix) or empty string if not found.
@@ -126,64 +77,6 @@ proc findPortBinding(hostPort: int): string =
     if deviceExists(containerName, deviceName):
       return containerName
   return ""
-
-proc getProxyDevices(containerName: string): seq[string] =
-  ## Get all local proxy devices on a container.
-  ## Cloned containers inherit source proxy devices, including ad-hoc host-* proxies.
-  let (deviceList, exitCode) = execCmdEx("incus config device list " & quoteShell(containerName))
-  if exitCode != 0:
-    return @[]
-
-  for line in deviceList.strip().splitLines():
-    let deviceName = line.strip()
-    if deviceName.len == 0:
-      continue
-    let (deviceType, typeExit) = execCmdEx("incus config device get " &
-      quoteShell(containerName) & " " & quoteShell(deviceName) & " type 2>/dev/null")
-    if typeExit == 0 and deviceType.strip() == "proxy":
-      result.add(deviceName)
-
-proc reconfigureProxyDevices(containerName: string, port: int): int =
-  ## Remove inherited proxy devices and add new ones with correct ports.
-  ## All local proxy devices must be removed because copied host-* proxies can
-  ## conflict with the source container when the clone starts.
-  var devicesToRemove = getProxyDevices(containerName)
-
-  # Keep the old name-based fallback for compatibility if Incus cannot report
-  # device types for some reason.
-  var fallbackDevices = @["ssh-proxy"]
-  for i in 0 ..< ServicePortsCount:
-    fallbackDevices.add("svc-proxy-" & $i)
-  let dynamicBindings = getDynamicBindings(containerName)
-  for binding in dynamicBindings:
-    fallbackDevices.add("dyn-" & $binding.hostPort)
-  for device in fallbackDevices:
-    if device notin devicesToRemove:
-      devicesToRemove.add(device)
-
-  for device in devicesToRemove:
-    if deviceExists(containerName, device):
-      let exitCode = execCmd("incus config device remove " & quoteShell(containerName) & " " & quoteShell(device))
-      if exitCode != 0:
-        error(fmt"Failed to remove device {device}")
-        return exitCode
-  
-  var exitCode = execCmd(fmt"incus config device add {quoteShell(containerName)} ssh-proxy proxy " &
-                         fmt"listen=tcp:0.0.0.0:{port} connect=tcp:127.0.0.1:22 bind=host")
-  if exitCode != 0:
-    error("Failed to add SSH proxy device")
-    return exitCode
-  
-  let serviceBase = getServicePortBase(port)
-  for i in 0 ..< ServicePortsCount:
-    let servicePort = serviceBase + i
-    exitCode = execCmd(fmt"incus config device add {quoteShell(containerName)} svc-proxy-{i} proxy " &
-                       fmt"listen=tcp:0.0.0.0:{servicePort} connect=tcp:127.0.0.1:{servicePort} bind=host")
-    if exitCode != 0:
-      error(fmt"Failed to add service proxy device {i}")
-      return exitCode
-  
-  result = 0
 
 # --- Fast clone storage helper ---
 
@@ -339,100 +232,6 @@ proc runPostCreateScript(containerName, name, scriptPath: string): bool =
     warn("Script left at /tmp/ocdev-post-create.sh inside container")
     warn(fmt"Debug with: ocdev shell {name}")
     return false
-
-# --- Proxy device helper ---
-
-proc addProxyDevices(containerName: string, sshPort: int): int =
-  ## Add SSH and service proxy devices to container
-  ## Returns 0 on success, non-zero on failure
-  var exitCode = execCmd(fmt"incus config device add {containerName} ssh-proxy proxy " &
-                         fmt"listen=tcp:0.0.0.0:{sshPort} connect=tcp:127.0.0.1:22 bind=host")
-  if exitCode != 0:
-    error("Failed to add SSH proxy device")
-    return exitCode
-  
-  let serviceBase = getServicePortBase(sshPort)
-  for i in 0 ..< ServicePortsCount:
-    let servicePort = serviceBase + i
-    exitCode = execCmd(fmt"incus config device add {containerName} svc-proxy-{i} proxy " &
-                       fmt"listen=tcp:0.0.0.0:{servicePort} connect=tcp:127.0.0.1:{servicePort} bind=host")
-    if exitCode != 0:
-      error(fmt"Failed to add service proxy device {i}")
-      return exitCode
-  
-  result = 0
-
-# --- Disk mount helper ---
-
-proc addDiskMounts(containerName: string): int =
-  ## Add host directory disk mounts to container
-  ## Returns 0 on success, non-zero on failure
-  let homeDir = getHomeDir()
-  
-  if dirExists(homeDir / ".config"):
-    let exitCode = execCmd(fmt"incus config device add {containerName} host-config disk " &
-                           fmt"source={homeDir}/.config path=/home/dev/.config shift=true")
-    if exitCode != 0:
-      error("Failed to mount ~/.config")
-      return exitCode
-  
-  if dirExists(homeDir / ".opencode"):
-    let exitCode = execCmd(fmt"incus config device add {containerName} host-opencode disk " &
-                           fmt"source={homeDir}/.opencode path=/home/dev/.opencode shift=true")
-    if exitCode != 0:
-      error("Failed to mount ~/.opencode")
-      return exitCode
-
-  if dirExists(homeDir / ".claude"):
-    let exitCode = execCmd(fmt"incus config device add {containerName} host-claude disk " &
-                           fmt"source={homeDir}/.claude path=/home/dev/.claude shift=true")
-    if exitCode != 0:
-      error("Failed to mount ~/.claude")
-      return exitCode
-
-  if dirExists(homeDir / ".codex"):
-    let exitCode = execCmd(fmt"incus config device add {containerName} host-codex disk " &
-                           fmt"source={homeDir}/.codex path=/home/dev/.codex shift=true")
-    if exitCode != 0:
-      error("Failed to mount ~/.codex")
-      return exitCode
-
-  if dirExists(homeDir / ".omp"):
-    let exitCode = execCmd(fmt"incus config device add {containerName} host-omp disk " &
-                           fmt"source={homeDir}/.omp path=/home/dev/.omp shift=true")
-    if exitCode != 0:
-      error("Failed to mount ~/.omp")
-      return exitCode
-  
-  if dirExists(homeDir / ".ssh"):
-    let exitCode = execCmd(fmt"incus config device add {containerName} host-ssh disk " &
-                           fmt"source={homeDir}/.ssh path=/home/dev/.ssh readonly=true shift=true")
-    if exitCode != 0:
-      error("Failed to mount ~/.ssh")
-      return exitCode
-  
-  if fileExists(homeDir / ".gitconfig"):
-    let exitCode = execCmd(fmt"incus config device add {containerName} host-gitconfig disk " &
-                           fmt"source={homeDir}/.gitconfig path=/home/dev/.gitconfig readonly=true shift=true")
-    if exitCode != 0:
-      error("Failed to mount ~/.gitconfig")
-      return exitCode
-  
-  if dirExists(homeDir / ".local" / "share" / "opencode"):
-    let exitCode = execCmd(fmt"incus config device add {containerName} host-oc-share disk " &
-                           fmt"source={homeDir}/.local/share/opencode path=/home/dev/.local/share/opencode shift=true")
-    if exitCode != 0:
-      error("Failed to mount ~/.local/share/opencode")
-      return exitCode
-  
-  if dirExists(homeDir / ".local" / "state" / "opencode"):
-    let exitCode = execCmd(fmt"incus config device add {containerName} host-oc-state disk " &
-                           fmt"source={homeDir}/.local/state/opencode path=/home/dev/.local/state/opencode shift=true")
-    if exitCode != 0:
-      error("Failed to mount ~/.local/state/opencode")
-      return exitCode
-  
-  result = 0
 
 proc checkPrerequisites(initialize = true): int =
   ## Check incus command and group membership
@@ -1151,17 +950,8 @@ proc cmdExport*(name: string, output = ""): int =
   # Temporarily remove host-specific devices (disk mounts, proxy ports)
   # so the backup doesn't contain paths/ports tied to this host.
   # We'll restore them after export.
-  let diskDevices = @["host-config", "host-opencode", "host-claude", "host-codex", "host-omp", "host-ssh",
-                      "host-gitconfig", "host-oc-share", "host-oc-state"]
-  let proxyDevices = @["ssh-proxy", "svc-proxy-0", "svc-proxy-1",
-                       "svc-proxy-2", "svc-proxy-3", "svc-proxy-4",
-                       "svc-proxy-5", "svc-proxy-6", "svc-proxy-7",
-                       "svc-proxy-8", "svc-proxy-9"]
-
   info("Stripping host-specific devices before export...")
-  for device in diskDevices & proxyDevices:
-    if deviceExists(containerName, device):
-      discard execCmd(fmt"incus config device remove {containerName} {device}")
+  removeArchiveDevices(containerName, diskDeviceNames() & standardProxyNames())
 
   # Export container (full backup including rootfs, without host-specific devices)
   info(fmt"Exporting container '{name}'...")
@@ -1250,11 +1040,7 @@ proc cmdImport*(name: string, file: string): int =
   # Remove inherited disk mounts (source paths won't match on new host)
   # and add fresh ones pointing to the current host's home directory
   info("Configuring disk mounts...")
-  let diskDevices = @["host-config", "host-opencode", "host-claude", "host-codex", "host-omp", "host-ssh",
-                      "host-gitconfig", "host-oc-share", "host-oc-state"]
-  for device in diskDevices:
-    if deviceExists(containerName, device):
-      discard execCmd(fmt"incus config device remove {containerName} {device}")
+  removeArchiveDevices(containerName, diskDeviceNames())
 
   exitCode = addDiskMounts(containerName)
   if exitCode != 0:

@@ -74,6 +74,12 @@ proc main() =
       echo %*{"name": "ready", "config": {"volatile.uuid": "base-uuid"}, "expanded_devices": disks}
     elif "/storage-pools/" in a[1]: echo %*{"driver": "btrfs"}
     else: echo %*{"expanded_devices": {"root": {"pool": "fixture"}}}
+  of "launch":
+    doAssert a[3 .. ^1] == @["--profile", "default", "--profile", "ocdev"]
+    if state.hasKey(a[2]): quit(1)
+    state[a[2]] = %*{"name": a[2], "status": "Running",
+      "config": {"volatile.uuid": a[2] & "-uuid"}, "expanded_devices": {}}
+    save()
   of "copy":
     if live == "collision":
       state[a[2]] = %*{"name": a[2], "status": "Running",
@@ -110,12 +116,16 @@ proc main() =
     of "list":
       for name, _ in devices: echo name
     of "get":
+      if a[5] == "type" and fileExists(root / "no-device-types"): quit(1)
       if devices.hasKey(a[4]) and devices[a[4]].hasKey(a[5]): echo devices[a[4]][a[5]].getStr
       else: echo ""
     of "remove":
       devices.delete(a[4])
       save()
     of "add":
+      if fileExists(root / "fail-first-proxy") and a[4] == "ssh-proxy":
+        removeFile(root / "fail-first-proxy")
+        quit(1)
       if live == "occupied" and a[4].startsWith("dyn-"): quit(1)
       let device = %*{"type": a[5]}
       for arg in a[6 .. ^1]:
@@ -137,10 +147,15 @@ proc main() =
       echo %*[{"name": "api", "status": "Running", "command": "private-sentinel"}]
     else: echo "task-output"
   of "file": doAssert a[1] == "push"
-  of "export": writeFile(a[2], "dummy archive")
+  of "export":
+    let devices = state[a[1]]["expanded_devices"]
+    writeFile(root / "export-devices.json", $devices)
+    if fileExists(root / "fail-export"): quit(7)
+    writeFile(a[2], $devices)
   of "import":
+    let devices = parseFile(a[1])
     state[a[2]] = %*{"name": a[2], "status": "Stopped",
-      "config": {"volatile.uuid": a[2] & "-uuid"}, "expanded_devices": {}}
+      "config": {"volatile.uuid": a[2] & "-uuid"}, "expanded_devices": devices}
     save()
   of "profile": doAssert a[1] == "show"
   else:

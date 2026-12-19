@@ -54,6 +54,39 @@ proc calls(f: Fixture): seq[JsonNode] =
     for line in readFile(f.sandbox.home / "calls").splitLines():
       if line.len > 0: result.add(parseJson(line))
 
+# Expected devices are independent of the production table and port helpers.
+const MountCases = [
+  ("host-config", ".config"), ("host-opencode", ".opencode"), ("host-claude", ".claude"),
+  ("host-codex", ".codex"), ("host-omp", ".omp"), ("host-ssh", ".ssh"),
+  ("host-gitconfig", ".gitconfig"), ("host-oc-share", ".local/share/opencode"),
+  ("host-oc-state", ".local/state/opencode")]
+
+proc populateHome(home: string) =
+  for (_, path) in MountCases:
+    if path == ".gitconfig": writeFile(home / path, "")
+    else: createDir(home / path)
+
+proc expectedDisk(home, path: string): JsonNode =
+  result = %*{"type": "disk", "source": home / path, "path": "/home/dev/" & path, "shift": "true"}
+  if path in [".ssh", ".gitconfig"]: result["readonly"] = %"true"
+
+proc expectedProxies(ssh: int): JsonNode =
+  result = newJObject()
+  for i in -1 .. 9:
+    let name = if i < 0: "ssh-proxy" else: "svc-proxy-" & $i
+    let port = if i < 0: ssh else: ssh + 100 + i
+    let target = if i < 0: 22 else: port
+    result[name] = %*{"type": "proxy", "listen": "tcp:0.0.0.0:" & $port,
+      "connect": "tcp:127.0.0.1:" & $target, "bind": "host"}
+
+proc deviceChanges(calls: seq[JsonNode], instance: string): seq[string] =
+  for call in calls:
+    if call[0].getStr == "config" and call[1].getStr == "device" and call[2].getStr in ["add", "remove"]:
+      check call[3].getStr == instance
+      result.add(call[2].getStr & " " & call[4].getStr)
+    elif call[0].getStr == "export": result.add("export")
+    elif call == %*["exec", instance, "--", "bash", "/tmp/provision.sh"]: result.add("provision")
+
 proc liveScript(f: Fixture; script: string; scenario = "success"): RunResult =
   # Bash gets only the utilities it needs and the compiled fake. Never inherit
   # a real Incus command or the caller's client configuration.
@@ -466,6 +499,104 @@ suite "Compiled CLI recipes":
       for _, path in walkDir(registry):
         check not path.extractFilename.startsWith(".recipe-")
     check dirExists(pointer)
+
+  test "fresh creation mounts only present sources of the correct kind after provisioning":
+    let home = s.home / "host with spaces"
+    s.env["HOME"] = home
+    populateHome(home)
+    let ssh = f.cli(@["create", "full", "--fresh"])["ssh_port"].getInt
+    var expected = expectedProxies(ssh)
+    var changes: seq[string]
+    for name in expected.keys: changes.add("add " & name)
+    changes.add("provision")
+    for (name, path) in MountCases:
+      expected[name] = expectedDisk(home, path)
+      changes.add("add " & name)
+    check readJson(f.state)["ocdev-full"]["expanded_devices"] == expected
+    check deviceChanges(f.calls(), "ocdev-full") == changes
+
+    let sparse = s.home / "sparse"
+    createDir(sparse / ".config")
+    createDir(sparse / ".gitconfig") # must be a regular file
+    writeFile(sparse / ".ssh", "") # must be a directory
+    s.env["HOME"] = sparse
+    let other = f.cli(@["create", "sparse", "--fresh"])["ssh_port"].getInt
+    expected = expectedProxies(other)
+    expected["host-config"] = expectedDisk(sparse, ".config")
+    check readJson(f.state)["ocdev-sparse"]["expanded_devices"] == expected
+
+  test "clones replace inherited proxies on the destination and preserve disks":
+    var state = readJson(f.state)
+    let inherited = state["ocdev-base"]["expanded_devices"]
+    inherited["svc-proxy-2"] = expectedProxies(2200)["svc-proxy-2"]
+    inherited["dyn-8080"] = %*{"type": "proxy", "listen": "tcp:0.0.0.0:8080", "connect": "tcp:127.0.0.1:80"}
+    inherited["custom"] = %*{"type": "proxy", "listen": "tcp:127.0.0.1:9900"}
+    inherited["data"] = %*{"type": "disk", "path": "/srv/data"}
+    for name in ["normal", "fallback"]:
+      if name == "fallback":
+        inherited.delete("custom")
+        writeFile(s.home / "no-device-types", "")
+      writeJson(f.state, state)
+      let before = f.calls().len
+      let ssh = f.cli(@["create", name, "--from", "base/ready"])["ssh_port"].getInt
+      let current = readJson(f.state)
+      check current["ocdev-base"] == state["ocdev-base"]
+      var expected = expectedProxies(ssh)
+      expected["data"] = inherited["data"]
+      check current["ocdev-" & name]["expanded_devices"] == expected
+      let changes = deviceChanges(f.calls()[before .. ^1], "ocdev-" & name)
+      var changesExpected: seq[string]
+      for key in inherited.keys:
+        if key != "data": changesExpected.add("remove " & key)
+      for key in expected.keys:
+        if key != "data": changesExpected.add("add " & key)
+      check changes == changesExpected
+
+  test "import replaces old host mounts and retries proxy setup with the reserved block":
+    let archive = s.home / "old archive"
+    var old = expectedProxies(2200)
+    for (name, path) in MountCases: old[name] = expectedDisk("/old/home", path)
+    old["data"] = %*{"type": "disk", "path": "/other"}
+    writeJson(archive, old)
+    createDir(s.home / ".ssh")
+    writeFile(s.home / "fail-first-proxy", "")
+    let ssh = f.cli(@["import", "moved", "--file", archive])["ssh_port"].getInt
+    check ssh != 2200
+    var expected = expectedProxies(ssh)
+    expected["host-ssh"] = expectedDisk(s.home, ".ssh")
+    expected["data"] = old["data"]
+    check readJson(f.state)["ocdev-moved"]["expanded_devices"] == expected
+    var changes: seq[string]
+    for name in expectedProxies(2200).keys: changes.add("remove " & name)
+    changes.add("add ssh-proxy") # first attempt fails
+    for name in expectedProxies(ssh).keys: changes.add("add " & name)
+    for (name, _) in MountCases: changes.add("remove " & name)
+    changes.add("add host-ssh")
+    check deviceChanges(f.calls(), "ocdev-moved") == changes
+
+  test "successful and failed exports restore standard devices and leave unrelated ones alone":
+    populateHome(s.home)
+    let ssh = f.cli(@["create", "demo", "--fresh"])["ssh_port"].getInt
+    var original = readJson(f.state)
+    let unrelated = %*{"data": {"type": "disk", "path": "/data"},
+      "dyn-8020": {"type": "proxy", "listen": "tcp:0.0.0.0:8020", "connect": "tcp:127.0.0.1:80"}}
+    for key, device in unrelated: original["ocdev-demo"]["expanded_devices"][key] = device
+    writeJson(f.state, original)
+    var expected: seq[string]
+    for (name, _) in MountCases: expected.add("remove " & name)
+    for name in expectedProxies(ssh).keys: expected.add("remove " & name)
+    expected.add("export")
+    for name in expectedProxies(ssh).keys: expected.add("add " & name)
+    for (name, _) in MountCases: expected.add("add " & name)
+    for failExport in [false, true]:
+      if failExport: writeFile(s.home / "fail-export", "")
+      let before = f.calls().len
+      let archive = s.home / ("export-" & $failExport)
+      discard f.cli(@["export", "demo", "--output", archive], ok = not failExport)
+      check fileExists(archive) == not failExport
+      check readJson(s.home / "export-devices.json") == unrelated
+      check readJson(f.state) == original
+      check deviceChanges(f.calls()[before .. ^1], "ocdev-demo") == expected
 
   test "only snapshot clones query snapshots and each copy uses the selected source":
     createDir(s.home / ".ocdev")
