@@ -1,13 +1,15 @@
 # ocdev
 
-Run a development environment in an Incus system container. Each fresh
-environment gets its own Docker daemon, a `dev` account, SSH access and ten
-forwarded service ports. You can run two projects that both listen on port
-3000 and give each one a different port on the host.
+ocdev runs development environments in Incus system containers.
+The host is the Linux machine that runs Incus and ocdev. The guest is
+the container where your project runs.
 
-The **host** is the Linux machine running Incus and ocdev. The **guest** is
-the container where your project runs. Run the examples on the host unless
-a step says otherwise.
+Each fresh environment gets its own Docker daemon, a `dev` account, SSH
+access and ten forwarded service ports. For example, two projects in
+separate guests can both listen on port 3000. You can reach each project
+through a different port on the host.
+
+Unless a step says otherwise, run the examples on the host.
 
 | I want to… | Start here |
 | --- | --- |
@@ -22,14 +24,15 @@ a step says otherwise.
 
 ## Installation
 
-This guide follows `main`. Check `ocdev --version` and `ocdev --help` if
-you use a release. The latest release may predate a change described here.
+This guide follows `main`, which can include changes since the latest
+release. To see which release you use, run `ocdev --version`.
+Run `ocdev --help` to see which commands it supports.
 
 ### Linux x86-64 binary
 
-In an empty directory, use the [GitHub CLI](https://cli.github.com/) to
-download the latest archive and its checksum. If you downloaded both files
-from [GitHub Releases](https://github.com/pigmej/ocdev/releases/latest)
+Start in an empty directory. Use the [GitHub CLI](https://cli.github.com/)
+to download the latest archive and its checksum. If you already downloaded
+both files from [GitHub Releases](https://github.com/pigmej/ocdev/releases/latest)
 in a browser, start at `sha256sum`.
 
 ```sh
@@ -39,9 +42,13 @@ gh release download --repo pigmej/ocdev --pattern 'ocdev-*-linux-amd64.tar.gz*' 
   ./ocdev --version
 ```
 
-Continue once the checksum reports `OK` and the binary prints its version.
-For a first installation, put it on `PATH` for this shell. If you already
-have ocdev, check `command -v ocdev` before replacing your installation.
+If the checksum fails or the binary prints no version number, stop here.
+On success, the output shows `OK` and the version number.
+If you already use ocdev, run `command -v ocdev` to find your current copy
+before you replace it.
+
+These commands install the binary and add its directory to `PATH` for
+this shell.
 
 ```sh
 mkdir -p "$HOME/.local/bin" &&
@@ -54,7 +61,8 @@ mkdir -p "$HOME/.local/bin" &&
 Use [Nim](https://nim-lang.org/install.html) 2.4.0 or newer,
 [Atlas](https://github.com/nim-lang/atlas), Git, GNU Make and a C toolchain.
 If you already have a checkout, start at `make dev-setup` in the repository
-root. This restores the pinned dependencies.
+root. This command restores the exact dependency versions that the project
+specifies.
 
 ```sh
 git clone https://github.com/pigmej/ocdev.git && cd ocdev
@@ -64,8 +72,9 @@ make dev-setup &&
   ocdev --version
 ```
 
-To try the CLI **without an Incus server**, validate a bundled project from
-the repository root. Expect `"valid": true` and `"seed_file_count": 3`.
+You can try the CLI without an Incus server. From the repository root,
+run this command on a sample project. Look for `"valid": true` and
+`"seed_file_count": 3` in the output.
 
 ```sh
 ocdev project validate examples/projects/node-redis/project.yaml --json
@@ -75,8 +84,9 @@ ocdev project validate examples/projects/node-redis/project.yaml --json
 
 Run ocdev as your regular user on a Linux host with
 [Incus installed and initialized](https://linuxcontainers.org/incus/docs/main/installing/).
-The CLI checks membership in `incus-admin`. Confirm the selected remote and
-project before creating or changing an environment.
+ocdev requires membership in the `incus-admin` group. Before you create or
+change an environment, make sure that Incus points to the right remote
+and project.
 
 ```sh
 incus remote get-default
@@ -86,31 +96,38 @@ ocdev doctor --json
 ```
 
 An empty list is normal on a new host. Look for `"ok": true` in the doctor
-report. If a check fails, see [host setup and diagnostics](docs/troubleshooting.md).
+report. If a command fails or the report shows `"ok": false`, see
+[host setup and diagnostics](docs/troubleshooting.md).
 
 ## Create your first environment
 
-Choose an unused name. The examples use `demo`, which appears in Incus as
-`ocdev-demo`. If you already have an environment, skip creation and substitute
-its short name in the [connection commands](docs/commands.md#connect-to-an-environment).
+If you already have an environment, skip to the
+[connection commands](docs/commands.md#connect-to-an-environment).
+Use its short name in place of `demo`.
 
-`--fresh` uses the configured image even if you normally clone a base. Check
-the built-in image with `incus image info images:ubuntu/25.10`. If that
-alias is unavailable, [configure an available Ubuntu image](docs/commands.md#user-defaults)
-before creating the environment.
+For a new environment, choose an unused name. This example uses `demo`,
+which Incus displays as `ocdev-demo`.
+
+The `--fresh` flag uses the image in your configuration and ignores the
+default clone source. To see whether the built-in image is available, run
+`incus image info images:ubuntu/25.10`. If the alias is unavailable,
+[choose another Ubuntu image](docs/commands.md#user-defaults) before you
+create the environment.
 
 > [!IMPORTANT]
-> Fresh environments share selected [host files](docs/commands.md#host-files)
-> with the guest, including read-only access to `~/.ssh` when present. Most
-> shared directories are writable. Forwarded ports listen on all IPv4
-> interfaces. Review the mounts and host firewall before creating an environment.
+> Before you create an environment, review the [host files](docs/commands.md#host-files)
+> that ocdev shares with the guest. The guest can write to most shared
+> directories. If `~/.ssh` exists, the guest has read-only access to it.
+> Review the host firewall too. Forwarded ports listen on all IPv4 interfaces.
 
 ```sh
 ocdev create --name=demo --fresh
 ```
 
-Once creation succeeds, run these commands on the host. `id -un` should print
-`dev`. The last command opens an interactive shell. Type `exit` to return.
+After ocdev creates the environment, run these commands on the host.
+`ocdev ssh` prints connection details. Look for `dev` in the output of
+`id -un`. The last command, `ocdev shell`, opens an interactive session
+through Incus. Type `exit` to return to the host.
 
 ```sh
 ocdev list
@@ -119,13 +136,11 @@ ocdev exec demo -- id -un
 ocdev shell --name=demo
 ```
 
-`ocdev ssh` prints connection details. `ocdev shell` opens a session directly
-through Incus. To start working on a project,
-[clone its repository inside the guest](docs/commands.md#work-on-a-repository).
+To work on a project, [clone its repository inside the guest](docs/commands.md#work-on-a-repository).
 
 ## Next steps
 
-- [Command guide](docs/commands.md) covers daily use, JSON output, archives and deletion.
-- [Recipe walkthrough](docs/recipes.md) shows how to deliver a file and run a task from a snapshot.
+- The [command guide](docs/commands.md) covers daily use, JSON output, archives and deletion.
+- The [recipe walkthrough](docs/recipes.md) shows how to deliver a file and run a task from a snapshot.
 - [Raycast commands](raycast/README.md) manage bindings on a remote ocdev host from macOS.
-- [Development guide](docs/development.md) explains the code layout, `make check` and optional live tests.
+- The [development guide](docs/development.md) explains the code layout, `make check` and optional live tests.

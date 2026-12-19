@@ -4,8 +4,9 @@
 
 ## Check the target first
 
-Use the same host account, Incus remote and project that you used to create
-the environment. These checks leave instances, mounts and bindings alone.
+Start with these read-only commands. They leave instances, mounts and
+bindings alone. Use the same host account, Incus remote and project that
+you used to create the environment.
 
 ```sh
 command -v ocdev
@@ -18,103 +19,112 @@ ocdev ports --json
 ocdev bindings --json
 ```
 
-Read the `ok` field even if `doctor` exits successfully. For a script with
-jq, test both the command and its result.
+Even if `doctor` exits successfully, read the `ok` field. In a script,
+you can use jq to test both the exit status and the result.
 
 ```sh
 report=$(ocdev doctor --json) && printf '%s\n' "$report" | jq -e '.ok == true'
 ```
 
-| Check or symptom | What to verify |
+| Result | What it means |
 | --- | --- |
-| `incus.executable` fails | The `incus` client must be available on this user's `PATH`. |
+| `incus.executable` fails | Make sure that the `incus` client is on this user's `PATH`. |
 | `incus.connection` succeeds | `instance_count` includes other instances visible in the selected project. |
-| `ports.allocations` fails | Compare `missing_instances` with `incus list` and your selected target. A local allocation can outlive an instance. |
-| `incus.metadata_and_ports` fails | Check `incus list` and `ocdev ports --json` separately to distinguish a backend problem from malformed local records. |
-| Every row says `DELETED` | A failed Incus query can produce this human-readable result. Check the JSON commands before drawing conclusions. |
+| `ports.allocations` fails | Compare `missing_instances` with `incus list` for the selected remote and project. A local port reservation can outlast an instance. |
+| `incus.metadata_and_ports` fails | Run `incus list` and `ocdev ports --json` separately. This helps distinguish an Incus error from an invalid local record. |
+| Every row says `DELETED` | If an Incus query fails, the table can show this result. Read the JSON output before you act. |
 
-**Do not delete an instance or remove an allocation based on this table alone.**
-A different remote, project or host account can look like missing state.
+Do not delete an instance or release a port based on this table alone.
+If you use a different remote, project or host account, an existing
+environment can appear to be missing.
 
 ## Host setup
 
 ### Incus is unavailable
 
 Use the [Incus installation guide](https://linuxcontainers.org/incus/docs/main/installing/)
-for your distribution. On a new host, an administrator must initialize
-storage, networking and the default profile. `sudo incus admin init` is a
-first-time setup command. Avoid reinitializing an existing server to resolve
-a connection error.
+for your distribution. On a new host, an administrator must set up
+storage, the network and the default profile. Use `sudo incus admin init`
+only for the initial setup. Do not initialize an existing server again
+to fix a connection error.
 
-If ocdev reports `User not in incus-admin group`, check `groups` in the shell
-running ocdev. The group grants administrative access. An administrator can
-authorize a trusted account with `sudo usermod -aG incus-admin "$USER"`. Log
-out and back in for the new membership to take effect.
+If ocdev reports `User not in incus-admin group`, run `groups` in the
+shell where you run ocdev. The group grants administrative access.
+An administrator can add a trusted account with
+`sudo usermod -aG incus-admin "$USER"`. Log out and back in for the new
+membership to take effect.
 
 ### A command rejects the environment name
 
-For ordinary human-readable commands, use `ocdev shell --name=demo` or
-`ocdev ssh -n=demo`. Use the short environment name without the `ocdev-`
-prefix. `exec` has its own syntax, as in `ocdev exec demo -- pwd`.
+Use the short environment name without the `ocdev-` prefix.
+For example, use `ocdev shell --name=demo` or `ocdev ssh -n=demo`.
+The `exec` command takes the name directly, as in `ocdev exec demo -- pwd`.
 
 ## Creation failed
 
-| Symptom | Next check |
+| Symptom | What to do |
 | --- | --- |
-| Unexpected clone or invalid config | Review `~/.ocdev/config.json` and [source selection](commands.md#choose-a-source). `--fresh` ignores a valid clone default. Invalid config must still be corrected. |
-| Image alias unavailable | Check `incus image info images:ubuntu/25.10` or the configured alias. Select an available Ubuntu image with `base_image`. |
-| Network or package installation failed | Fresh provisioning runs `ping` against `archive.ubuntu.com` before installing packages. Check that the image includes `ping` and that the guest can resolve names, send ICMP requests and reach package repositories. |
-| Fast clone unavailable | Check `incus storage list` and the source's root disk pool. A `dir` pool cannot be used for this clone path. Choose a prepared copy-on-write source. |
-| A port reservation already exists | Compare the allocation with the instance and any in-progress creation. Another creator or a failed operation may still own the reservation. |
-| A custom post-create script failed | The environment and its ports are retained. Inspect it using `ocdev shell --name=demo`. An execution failure leaves `/tmp/ocdev-post-create.sh` in the guest. |
-| A recipe task failed | Inspect `ocdev runs list demo --json` and follow the [setup recovery steps](recipes.md#recover-from-failed-setup). |
+| Unexpected clone or invalid configuration | Review `~/.ocdev/config.json` and [how ocdev chooses a source](commands.md#choose-a-source). `--fresh` ignores a valid clone default. If the configuration is invalid, you still need to correct it. |
+| Image alias unavailable | Run `incus image info images:ubuntu/25.10` or use the alias in your configuration. Set `base_image` to an available Ubuntu image. |
+| Network or package installation failed | Before it installs packages, ocdev runs `ping` against `archive.ubuntu.com`. Make sure that the image includes `ping`. The guest must resolve names, send ICMP requests and reach package repositories. |
+| Fast clone unavailable | Run `incus storage list`. Find the pool for the source's root disk. If it uses `dir`, choose a source on a copy-on-write pool. |
+| A port reservation already exists | Compare the reservation with the instance and any creation in progress. A concurrent or failed operation can still hold the reservation. |
+| A custom post-create script failed | ocdev keeps the environment and its ports. Use `ocdev shell --name=demo` to inspect the guest. If the script fails during execution, it stays at `/tmp/ocdev-post-create.sh` in the guest. |
+| A recipe task failed | Run `ocdev runs list demo --json`. Follow the [setup recovery steps](recipes.md#recover-from-failed-setup). |
 
 ## SSH or Docker is unavailable
 
-1. Check `ocdev inspect demo --json`. For a recipe environment, check
-   `exists`, `identityMatches` and `containerRunning`. If the recorded UUID
-   differs, stop here and identify the replacement before changing anything.
+1. Run `ocdev inspect demo --json`. For a recipe environment, read
+   `exists`, `identityMatches` and `containerRunning`. If the instance ID
+   (UUID) differs from the saved ID, identify the replacement before
+   you change anything.
 2. If the instance is running, use `ocdev ssh --name=demo` to find the
-   allocated host port. Use `ocdev shell --name=demo` for direct access.
-3. On a freshly provisioned guest, inspect service status with
-   `ocdev exec demo -- systemctl is-active ssh docker`. Check that the SSH
-   key you intend to use is authorized for `dev`.
-4. For Docker, inspect `incus profile show ocdev` for `security.nesting`
-   and check `ocdev exec demo -- id` for group membership. A shared profile
-   can affect multiple guests. Review its users before changing it.
+   host port. For direct access, use `ocdev shell --name=demo`.
+3. On a fresh guest, run `ocdev exec demo -- systemctl is-active ssh docker`
+   to see which services are active. Make sure that the `dev` account
+   accepts your SSH key.
+4. For Docker, look for `security.nesting` in the output of
+   `incus profile show ocdev`. To see the user's groups, run
+   `ocdev exec demo -- id`. Before you change a shared profile, find out
+   which guests use it. A change can affect all of them.
 
 ## A program works in the shell but fails under exec
 
-`ocdev exec` skips shell startup files. Tools installed through nvm or a
-user-specific `PATH` may only be available in an interactive shell. Find
-the executable with `command -v` inside `ocdev shell --name=demo`, then
-use its absolute guest path with [`exec`](commands.md#run-a-command-without-a-terminal).
+`ocdev exec` skips shell startup files. If a tool depends on nvm or
+a user-specific `PATH`, ocdev can fail to find it. In
+`ocdev shell --name=demo`, use `command -v` to find the executable.
+Then give [`exec`](commands.md#run-a-command-without-a-terminal) the
+absolute path to that executable in the guest.
 
 ## Binding failed
 
-For a mapping such as `3000:8080`, verify the guest application is listening
-on port 3000 and the host port 8080 is available. If `ss` is installed,
-`ss -ltn` shows listeners on the host. `ocdev bindings --json` also shows
-dynamic proxies on stopped instances. `ocdev ports --json` shows the
-separately allocated SSH and service ranges.
+For `3000:8080`, make sure that the app listens on guest port 3000.
+Host port 8080 must be free. If the host has `ss`, run `ss -ltn` to
+list the ports in use.
 
-A failed `rebind` can remove the original mapping before the new one is
-created. Inspect the old and new endpoints with `ocdev bind --name=demo --list`,
-substituting each name. If the port is free and the original owner and
-mapping are confirmed, restore only that mapping with
-[`bind`](commands.md#reach-an-app-from-the-host). Avoid moving a binding
-whose owner is unclear.
+Run `ocdev bindings --json` to see dynamic bindings, even on stopped
+instances. To see the separate SSH and service ports, run
+`ocdev ports --json`.
 
-On hosts using UFW, `sudo ufw status numbered` shows the active rules. Check
-the actual listening ports and intended interfaces, including any private
-network interface such as `tailscale0`. Keep an existing administrative
-connection accessible when planning rule changes.
+If `rebind` fails, the original owner can lose its binding. Run
+`ocdev bind --name=demo --list` for each environment. Replace the example
+name with the old and new names in turn.
+
+If you cannot identify the original owner and mapping, leave the port
+alone. Otherwise, make sure that the port is free. Restore only the
+original mapping with [`bind`](commands.md#reach-an-app-from-the-host).
+
+If the host uses UFW, run `sudo ufw status numbered` to see the active
+rules. Compare them with the listening ports and intended interfaces.
+Include private interfaces such as `tailscale0`. While you plan rule changes,
+keep an administrative connection open.
 
 ## After an export
 
-Export temporarily removes known mounts, SSH and service proxies. An archive
-can be written successfully even if a device fails to return. For an export
-you have scheduled, compare the following **before and after** on the host.
+During export, ocdev temporarily removes known mounts and the SSH and
+service proxies. Even after it writes the archive, ocdev can fail to
+restore a device. For a planned export, run these commands on the host
+before and after the export.
 
 ```sh
 ocdev inspect demo --json
@@ -123,12 +133,13 @@ ocdev bindings --json
 incus config device show ocdev-demo
 ```
 
-The Incus device list is the direct check. Local port assignments alone
-cannot prove that a listener was restored. Compare the instance UUID, device
-names, mount sources, permissions, proxy addresses and guest targets. Keep
-the output private because it can contain host paths. If anything differs,
-preserve the original configuration for recovery and avoid repeating export
-or moving ports to try to repair it.
+Compare the two Incus device lists. Local port assignments alone cannot
+tell you whether a listener returned. Compare the instance UUID, device
+names, mount sources, permissions, proxy addresses and destinations
+in the guest. Keep the output private because it can contain host paths.
+
+If anything differs, keep the original configuration for recovery.
+Do not repeat the export or move ports to try to fix the problem.
 
 ## Where local state lives
 
@@ -140,7 +151,9 @@ or moving ports to try to repair it.
 | `~/.ocdev/environments/` | Pinned recipe and project state, identity and operation locks |
 | `~/.ocdev/runs/` and `~/.ocdev/runs/logs/` | Operation records and bounded task output |
 
-Keep these files private. Avoid editing them while an operation is running.
-When reporting a problem, include the ocdev version, command with private
-values removed, exit status, failed check or operation ID, and the difference
-between expected and observed behavior. Review any logs before sharing them.
+Keep these files private. Avoid edits while an operation is running.
+
+When you report a problem, include the ocdev version, command and exit
+status. Remove private values from the command. Name the diagnostic that
+failed or include the operation ID. Describe what you expected and
+what happened. Before you share any logs, review them.

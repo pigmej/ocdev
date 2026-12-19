@@ -2,26 +2,33 @@
 
 [Start here](../README.md) · [Command guide](commands.md) · [Troubleshooting](troubleshooting.md)
 
-A **recipe** names an existing snapshot and defines tasks to run in a clone.
-A **project** selects one recipe and supplies local files and input defaults.
-Use a project when the same setup needs different configuration on different
-hosts. Use a [plain clone](commands.md#choose-a-source) if you only need a
-copy of an environment.
+A recipe names a snapshot and defines tasks for the clone.
+The snapshot must already exist. A project selects one recipe and supplies
+local files and default values for task inputs.
+
+If the same setup needs different configuration on different hosts, use
+a project. If you only need a copy of an environment, use a
+[plain clone](commands.md#choose-a-source).
 
 [Walkthrough](#try-a-small-project) · [Examples](#two-example-workflows) · [Schema](#definition-schema) · [Recovery](#recover-from-failed-setup) · [Services](#manage-services)
 
 ## Try a small project
 
-This walkthrough delivers a text file and reads it in the guest. You can
-write and validate the definitions without Incus. **Stop after validation**
-if you don't have a trusted source snapshot.
+This project copies a text file into the guest. A task in the guest
+reads the file. You can write both definitions and run the validation
+commands without Incus. If you have no trusted snapshot, stop after
+validation.
 
 ### Write the two definitions
 
-In an empty directory on the host, save this file as `recipe.yaml`. Change
-`base/ready` to the short name of your source and snapshot before creating
-an environment. In Incus the example source is `ocdev-base`. See
+In an empty directory on the host, save this file as `recipe.yaml`.
+The recipe uses the `ready` snapshot of the Incus instance `ocdev-base`.
+Before you create an environment, replace `base/ready` with the short
+name of your source and its snapshot name. See
 [how to find or take a snapshot](commands.md#choose-a-source).
+
+The `afterCreate` hook tells ocdev to run the `read-message` task during
+setup.
 
 ```yaml
 schemaVersion: 1
@@ -39,8 +46,9 @@ hooks:
   afterCreate: [read-message]
 ```
 
-Save the next file as `project.yaml` in the same directory. The project
-delivers `message.txt` **before** the `read-message` hook runs.
+In the same directory, save the next file as `project.yaml`. It tells
+ocdev to copy `message.txt` into the guest as `welcome.txt`. ocdev copies
+the file before it runs the `read-message` hook.
 
 ```yaml
 schemaVersion: 1
@@ -54,7 +62,9 @@ seedFiles:
     required: true
 ```
 
-Create the host file and validate both definitions.
+Create the text file on the host. Then run both validation commands.
+They test the structure of the definitions and find the recipe that the
+project names. They do not look for `message.txt` or the snapshot.
 
 ```sh
 printf 'Hello from the host\n' > message.txt
@@ -62,32 +72,40 @@ ocdev recipe validate ./recipe.yaml --json
 ocdev project validate ./project.yaml --json
 ```
 
-The recipe result includes a digest. The project result should look like this.
+The recipe result includes a digest that identifies the definition.
+Compare the project result with this example.
 
 ```json
 {"valid":true,"id":"welcome-local","recipe_id":"welcome","seed_file_count":1}
 ```
 
-Validation checks the schema and resolves the project's recipe. It does
-**not** check whether `message.txt` or the snapshot exists.
-
 ### Preview and create
 
-The source needs a copy-on-write storage pool, the `dev` account, `runuser`,
-GNU-compatible `timeout`, standard file utilities and a writable `/home/dev`.
-Inspect the snapshot's mounts, credentials and startup programs first.
-Choose an unused destination name.
+The preview contacts Incus. The source must use a copy-on-write storage
+pool. The guest needs a `dev` account that can write to `/home/dev`.
+It also needs `runuser`, GNU-compatible `timeout` and standard file
+utilities.
+
+Before you use the snapshot, inspect its mounts, credentials and startup
+programs. Choose an unused name for the clone.
+
+The preview examines the destination, snapshot, storage, files to copy and
+hook inputs. It creates no instance and reserves no ports. It writes no
+environment or operation record and runs no tasks.
 
 ```sh
 ocdev create --name=welcome-demo --project=./project.yaml --dry-run --json
 ```
 
-This preview contacts Incus. It checks the destination, snapshot, storage,
-seed files and hook inputs. Inspect `sourceSnapshot` and `hooks`. Allocations
-are provisional. The preview creates no instance, reserves no ports, writes no
-environment or operation record and runs no tasks.
+In the preview, make sure that `sourceSnapshot` and `hooks` match what
+you expect. Port assignments are provisional.
 
-When ready, create the clone and inspect it.
+This example needs `--project` to copy the message. ocdev never discovers
+a project automatically. For a self-contained recipe, replace `--project`
+with `--recipe=FILE` or `--recipe=ID`. Recipe creation rejects `--fresh`,
+`--from`, `--from-snapshot` and `--post-create`.
+
+When you are ready, create the clone. Then inspect it and list its tasks.
 
 ```sh
 ocdev create --name=welcome-demo --project=./project.yaml --json
@@ -95,18 +113,16 @@ ocdev inspect welcome-demo --json
 ocdev task list welcome-demo --json
 ```
 
-Look for `"setupStatus":"complete"` and `"identityMatches":true`. This example
-needs `--project` to deliver the message. ocdev never discovers a project
-automatically. For a self-contained recipe, replace `--project` with
-`--recipe=FILE` or `--recipe=ID`. Recipe creation rejects `--fresh`, `--from`,
-`--from-snapshot` and `--post-create` overrides.
+Look for `"setupStatus":"complete"` in the creation result and
+`"identityMatches":true` in the inspection result.
 
 ### Run a task and read its output
 
-Tasks run as `dev` in the guest and return a status and operation ID.
-Their output is available separately.
-The following example uses jq to select the exact run, even if other tasks
-are running on the host.
+Tasks run as `dev` in the guest. The task command returns a status and an
+operation ID. To read the output, use that ID to find the log.
+
+This example uses jq to get the ID from the result. Even if other tasks
+run on the host, the ID selects this run.
 
 ```sh
 result=$(ocdev task run welcome-demo read-message --json) &&
@@ -115,65 +131,76 @@ result=$(ocdev task run welcome-demo read-message --json) &&
   ocdev runs logs "$run_id" --tail 20 --json
 ```
 
-The `logs` field should contain `Hello from the host`. Use
-`ocdev runs list welcome-demo --json` to find earlier operations. For raw
-program output without run history, use
+Look for `Hello from the host` in the `logs` field. To find earlier
+operations, run `ocdev runs list welcome-demo --json`. For raw program
+output without a record in the run history, use
 `ocdev exec welcome-demo -- cat /home/dev/welcome.txt`.
 
 ## Two example workflows
 
-The repository includes two adaptable templates. Supply your own snapshot
-and application checkout at `/home/dev/workspace/app`. Each template needs
-Docker with Compose available to `dev` and a working `process-compose` binary.
+The repository includes two templates. Supply your own snapshot with the
+application checkout at `/home/dev/workspace/app`. Both templates require
+a working `process-compose` binary. The `dev` account needs access to
+Docker with Compose.
 
 | Project and recipe | Snapshot and application requirements | What setup does |
 | --- | --- | --- |
 | [Node + Redis project](../examples/projects/node-redis/project.yaml) · [recipe](../examples/recipes/node-redis.yaml) | `node-base/ready`, Node with `--env-file`, npm, `package.json`, lockfile, `server.js` and `npm test` | Runs `npm ci`, starts Redis, then starts `web` on port 3000. The app reads `PORT` and `REDIS_URL`. |
 | [Python + PostgreSQL project](../examples/projects/python-postgres/project.yaml) · [recipe](../examples/recipes/python-postgres.yaml) | `python-base/ready`, Python with venv and pip, `requirements.txt` including uvicorn and pytest, ASGI `app:app` | Creates a virtual environment, installs requirements, starts PostgreSQL, then starts `web` on port 8000. The app reads `DATABASE_URL`. |
 
-From the repository root you can validate both projects offline.
+From the repository root, you can run both validation commands offline.
 
 ```sh
 ocdev project validate examples/projects/node-redis/project.yaml --json
 ocdev project validate examples/projects/python-postgres/project.yaml --json
 ```
 
-Both projects deliver `.env.example` as `.env` with mode `0600`, plus the
-Compose and process-compose files. The Python launcher sources `.env` as
-shell code. Use trusted files. Replace the example database credentials
-privately. Use the guest's Docker daemon and avoid shared host Docker sockets.
+Both projects copy `.env.example` to `.env` with mode `0600`. They also
+copy the Compose and process-compose files. Use files you trust because
+the Python launcher runs `.env` as shell code. Replace the sample database
+credentials in your private configuration. Use the Docker daemon in the
+guest. Avoid shared Docker sockets on the host.
 
-Redis and PostgreSQL listen on guest loopback. Setup runs no database
-migrations or readiness checks. Allow time for the database to start, then
-run the recipe's `test` task. Use [port bindings](commands.md#reach-an-app-from-the-host)
-to reach the web process. The service commands manage `web`. The recipe's
-database tasks manage Docker Compose. Cleanup runs Compose `down` before
-deletion. Volumes on the guest filesystem disappear with the instance.
+Redis and PostgreSQL listen only on the loopback interface in the guest.
+Setup runs no database migrations and does not wait for the database to
+be ready. After the database starts, run the `test` task. To reach the
+web process from the host, use [port bindings](commands.md#reach-an-app-from-the-host).
+
+The service commands manage `web`. The database tasks in the recipe
+manage Docker Compose. Before deletion, cleanup runs Compose `down`.
+Deleting the instance removes the volumes on its local filesystem.
 
 ## Definition schema
 
-Use one YAML (`.yaml` or `.yml`) or JSON (`.json`) document. Each definition
-is limited to 1 MiB and 32 nested collections. Duplicate keys, unknown
-fields, YAML anchors and aliases, custom tags and unsupported versions are
-rejected. IDs are 1–128 characters, start with an ASCII letter or digit and
-allow letters, digits, `_`, `-` and `.`. Environment names have
+Save each definition as one YAML (`.yaml` or `.yml`) or JSON (`.json`)
+document. The limits are 1 MiB per definition and 32 nested collections.
+ocdev rejects duplicate keys, unknown fields, YAML anchors and aliases,
+custom tags and unsupported versions.
+
+IDs must have 1–128 characters and start with an ASCII letter or digit.
+You can use letters, digits, `_`, `-` and `.`. Environment names have
 [separate rules](commands.md).
 
 ### Recipe fields
 
 | Field | Meaning |
 | --- | --- |
-| `schemaVersion`, `id`, `name` | Required. Use integer `1`, an ID and a nonempty display name. |
-| `source` | Required. Set `snapshot` to `container/snapshot`. Optional `provider` must be `ocdev`. |
-| `tasks` | Required mapping from task IDs to definitions. An empty mapping is valid. |
-| `hooks` | Optional ordered `afterCreate` and `beforeDelete` lists of declared task IDs. |
-| `processCompose` | Optional service configuration. See [Manage services](#manage-services). |
+| `schemaVersion`, `id`, `name` | You must supply the integer `1`, an ID and a nonempty display name. |
+| `source` | You must set `snapshot` to `container/snapshot`. If you specify `provider`, use `ocdev`. |
+| `tasks` | Map task IDs to their definitions. The mapping is required but can be empty. |
+| `hooks` | You can list declared task IDs under `afterCreate` and `beforeDelete`. The tasks run in the order you list them. |
+| `processCompose` | To configure optional services, see [Manage services](#manage-services). |
 
-Every task requires `kind` and an absolute guest `cwd`. A `command` task
-requires `command` and accepts an `args` array of strings. A `taskfile` task
-requires `taskfile` and `task` and uses the guest's `task` executable.
-Guest paths cannot traverse `..`. Optional fields include `description`,
-`plane` (only `env`), `inputs` and `timeoutMs` (1–86400000, default 300000).
+Every task needs a `kind` and a working directory (`cwd`). Use an absolute
+path in the guest. Guest paths cannot contain `..` as a directory name.
+
+A `command` task requires `command` and accepts an `args` array of strings.
+A `taskfile` task requires `taskfile` and `task`. It uses the `task`
+executable in the guest.
+
+Optional fields include `description`, `plane` (only `env`), `inputs` and
+`timeoutMs`. The allowed range is 1–86400000 milliseconds. The default
+is 300000.
 
 ### Project fields
 
@@ -181,14 +208,21 @@ Guest paths cannot traverse `..`. Optional fields include `description`,
 | --- | --- |
 | `schemaVersion`, `id`, `name` | Use integer `1` and an ID. The display name is optional. |
 | `recipePath` or `recipeId` | Specify exactly one file path or locally registered ID. |
-| `seedFiles` | Optional array. Each entry requires a unique `id`, host `source`, unique absolute guest `destination`, quoted four-digit octal `mode` and boolean `required`. |
-| `inputDefaults` | Optional mapping of task IDs to declared, correctly typed, nonsecret input values by name. |
+| `seedFiles` | This optional array lists the files to copy from the host into the guest. |
+| `inputDefaults` | This optional mapping gives default values by task ID and input name. Use only declared, nonsecret inputs of the correct type. |
 
-Relative `recipePath` and seed `source` paths resolve from the project file's
-directory. `~/` expands on the host. A missing optional seed is skipped. Seed
-files are limited to 16 MiB each. Definitions, task input files and seeds must
-resolve to regular files. Symlinks to regular files work. Directories, devices
-and FIFOs are rejected.
+Each file in `seedFiles` needs a unique `id` and a host `source`.
+Give each file a unique, absolute `destination` in the guest. Write
+`mode` as a quoted four-digit octal value and `required` as a boolean.
+
+For relative `recipePath` and `source` paths, ocdev starts in the
+directory that contains the project file. It expands `~/` on the host.
+If an optional seed file is missing, ocdev skips it. Each seed file can
+contain up to 16 MiB.
+
+Definitions, task input files and seed files must resolve to regular files.
+You can use symlinks to regular files. ocdev rejects directories, devices
+and FIFOs.
 
 ### Task inputs
 
@@ -206,28 +240,37 @@ inputs:
     default: false
 ```
 
-For a task named `test` with this declaration, save `{"suite":"unit"}` in
-`inputs.json` and run `ocdev task run demo test --input-file=inputs.json --json`.
-Task input files must be JSON objects up to 1 MiB. Values take precedence in
-this order, highest first.
+Task input files must contain a JSON object and can be up to 1 MiB.
+For a task named `test` with the inputs above, save `{"suite":"unit"}`
+in `inputs.json`. Then run
+`ocdev task run demo test --input-file=inputs.json --json`.
 
-1. The explicit input file.
-2. The project's `inputDefaults` for the task.
-3. The recipe's input `default`.
+For each input, ocdev uses the first value it finds.
 
-The task receives the resolved values as **JSON on stdin** when there are
-values. The program must read stdin. ocdev performs no argument substitution
-or automatic environment-variable export.
+1. It looks in the input file.
+2. If that file supplies no value, ocdev looks in the project's
+   `inputDefaults` for the task.
+3. If neither source supplies a value, ocdev looks for a `default` in the recipe.
 
-Input names start with a letter and allow letters, digits and underscores.
-Types are `string`, `stringList`, `number` and `boolean`. Inputs can declare
-`required`, `secret`, `default` and `description`. Only strings and string
-lists support `choices`. Secret inputs cannot have defaults or choices.
-Both hook lists must resolve all required inputs during creation preflight.
-Hooks cannot prompt or read a task input file. Run tasks requiring secret
-inputs explicitly.
+If there are values, the task receives them as JSON on standard input
+(stdin). The program must read stdin. ocdev does not substitute the
+values into arguments or export them as environment variables.
+
+Start each input name with a letter. Use only letters, digits and `_`.
+The input types are `string`, `stringList`, `number` and `boolean`.
+You can declare `required`, `secret`, `default` and `description`. Only
+strings and lists of strings support `choices`. Secret inputs cannot
+have defaults or choices.
+
+Before it creates a clone, ocdev must find values for every required
+input in both hook lists. Hooks cannot prompt for values or read a task
+input file. Run tasks that require secret inputs explicitly.
 
 ## Register and pin a recipe
+
+Registration saves a fixed copy of the recipe under `~/.ocdev/recipes`.
+The recipe ID points to the revision you registered most recently.
+To see a summary, give `recipe show` a file or an ID.
 
 ```sh
 ocdev recipe add ./recipe.yaml --json
@@ -235,102 +278,124 @@ ocdev recipe list --json
 ocdev recipe show welcome --json
 ```
 
-Registration writes an immutable revision and updates the ID pointer under
-`~/.ocdev/recipes`. `recipe show` accepts a file or ID. Existing environments
-keep their resolved recipe and digest when the ID is updated. The digest
-covers the definition. Seed contents, network downloads and installed
-dependencies can still change.
+Updating the ID leaves the recipe and digest of existing environments
+unchanged. The digest identifies the recipe definition. Seed files,
+network downloads and installed dependencies can still change.
 
 ## Recover from failed setup
 
-If setup fails after cloning, the environment is retained. Start with
+If setup fails after cloning, ocdev keeps the environment. Start with
 `ocdev inspect welcome-demo --json` and `ocdev runs list welcome-demo --json`.
-Use the failure's `error.operationId` with `runs show` and `runs logs` to find
-the failed step. Failures before an operation starts can have no ID.
+If the error includes `error.operationId`, use it with `runs show` and
+`runs logs` to find the failed step. Failures before an operation starts
+can leave you without an ID.
 
-Check `exists`, `containerRunning` and `identityMatches` in the inspection
-result. A different UUID means the instance under that name has changed.
-ocdev checks the recorded UUID before modifying a recipe environment.
-Keep the record intact and identify the replacement before proceeding.
+Read `exists`, `containerRunning` and `identityMatches` in the inspection
+result. Before it changes a recipe environment, ocdev compares the
+instance ID (UUID) with the one it saved. If the UUIDs differ, another
+instance now uses that name. Keep the saved record intact. Identify the
+replacement before you proceed.
 
-For a running environment whose UUID matches, preview a rerun.
+If the guest is running and the UUIDs match, preview a rerun.
 
 ```sh
 ocdev setup welcome-demo --dry-run --json
 ```
 
-`ocdev setup welcome-demo --rerun --json` rereads the **saved host file paths**,
-atomically replaces each delivered file, repeats every `afterCreate` task in
-order and may start services again. Check that each action is safe to repeat.
-Editing the original recipe or project does not update the pinned definition.
+Before you repeat setup, make sure that each action is safe to repeat.
+Editing the original recipe or project does not change the saved definition.
+
+To repeat setup, run `ocdev setup welcome-demo --rerun --json`. ocdev
+reads the files at the saved host paths and replaces each guest file
+atomically. It repeats every `afterCreate` task in order and can start
+services again.
 
 ## Manage services
 
-The optional `processCompose` section requires an absolute guest `cwd` and
-a `file` path, absolute or relative to that directory. Optional fields are
-`binary`, `projectName`, `autostart` and `services`. Validation checks the
-definition only. Install the supervisor and provide its configuration in the
-guest. Each environment uses a dedicated Unix socket.
+To manage services with process-compose, install the supervisor and its
+configuration in the guest. Each environment uses its own Unix socket.
 
-For a project named `node-demo` with a configured `web` service, use these
-commands to check the process and inspect its recent output.
+The optional `processCompose` section requires an absolute working
+directory (`cwd`) in the guest. Specify a `file` path relative to that
+directory or an absolute path. You can also set `binary`, `projectName`,
+`autostart` and `services`. Validation covers only the definition.
+
+This example uses a project named `node-demo` with a `web` service.
+With `autostart: true`, setup runs `up --detached` after the hooks.
+Otherwise, run `ocdev services start node-demo` to start the supervisor.
+
+Use these commands to see the process status and recent output.
 
 ```sh
 ocdev services list node-demo --json
 ocdev services logs node-demo web --tail 50 --json
 ```
 
-With `autostart: true`, setup runs `up --detached` after the hooks. Otherwise,
-`ocdev services start node-demo` starts the supervisor. Use
-`ocdev services restart node-demo web` to restart one process. `start`, `stop`
-and `restart` accept a service name. Whole-stack stop and restart operate on
-the listed processes, filtered by `services` when declared. Logs require a
-service name. A running process does not guarantee application readiness.
-`ready` and `servicesReady` are reported as `unknown`.
+A running process does not guarantee that the application is ready.
+ocdev reports `ready` and `servicesReady` as `unknown`.
+
+To restart one process, run `ocdev services restart node-demo web`.
+The `start`, `stop` and `restart` commands accept a service name. Logs
+require a name. Without a name, stop and restart apply to the processes
+in the list. If the recipe declares `services`, those operations apply
+only to the declared processes in that list.
 
 ## Delete an environment
 
-Run `ocdev delete --name=welcome-demo --dry-run --json` and check
-`ownedResources`, `hooks` and `metadataOnly`. When you intend to remove the
-clone, `ocdev delete --name=welcome-demo --json` runs the `beforeDelete` hooks
-first. Hooks need a running guest. A failed hook stops deletion.
+Preview the deletion with
+`ocdev delete --name=welcome-demo --dry-run --json`.
+Review `ownedResources`, `hooks` and `metadataOnly`. If the recipe declares
+`beforeDelete` hooks, the guest must be running.
 
-A verified missing instance allows local metadata and allocation cleanup with
-hooks recorded as skipped. An unavailable backend or a replacement UUID does
-not authorize that cleanup. The source instance and snapshot remain separate.
+To remove the clone, run `ocdev delete --name=welcome-demo --json`. ocdev
+runs the hooks first. If a hook fails, deletion stops. The source instance
+and snapshot remain separate from the clone.
+
+If Incus reports that the instance no longer exists, ocdev can remove
+its local records and release its ports. It records the hooks as skipped.
+If ocdev cannot reach Incus or finds a different UUID, it refuses this
+cleanup.
 
 ## Output, state, and current limits
 
-- Successful JSON operations emit a single document on stdout. Recorded
-  mutations include `operationId`. Errors go to stderr with a nonzero exit.
-  See [JSON for automation](commands.md#json-for-automation).
-- `~/.ocdev/environments` stores pinned definitions and host references.
-  `~/.ocdev/runs` stores operation metadata. Public inspection output omits
-  command arguments, input defaults and file contents. Keep local records private.
-- `runs logs` and `services logs` accept `--tail` from 1 to 1000 lines, default
-  100. Task capture is capped at 64 KiB per task. The saved log keeps up to
-  16 KiB per task in a rolling 256 KiB log under `~/.ocdev/runs/logs`. Check
-  `truncated` when diagnosing incomplete output.
-- Treat logs as sensitive. Filtering supplied secrets and credential-shaped
-  lines is best effort. Review logs before sharing and use `umask 077` for
-  private redirection.
+On success, JSON commands write one document to stdout. Commands that
+record changes include `operationId`. On failure, commands write the error
+to stderr and return a nonzero exit status. See
+[JSON for automation](commands.md#json-for-automation).
+
+Keep the local records private. The directory `~/.ocdev/environments`
+holds the saved definitions and references to host files. The directory
+`~/.ocdev/runs` holds operation records. Public inspection output omits
+command arguments, input defaults and file contents.
+
+For `runs logs` and `services logs`, `--tail` accepts 1 to 1000 lines.
+The default is 100. ocdev captures up to 64 KiB per task. It saves up to
+16 KiB per task in a rolling 256 KiB log under `~/.ocdev/runs/logs`.
+If the output looks incomplete, read the `truncated` field.
+
+Treat logs as sensitive. ocdev tries to filter out supplied secrets and
+lines that look like credentials. Because the filter can miss secrets, review
+each log before you share it. For private output, set `umask 077` before
+you redirect the log to a file.
 
 ## Snapshot trust and private configuration
 
-Treat snapshots, hooks and tasks as trusted code. They can access mounted
-files, credentials and external services. Keep real secret values and private
-project definitions outside public repositories. Use private directories
-(mode `0700`) and files (mode `0600`). Seed delivery transports file contents
-without providing encryption, rotation or cleanup of external resources.
+Use only snapshots, hooks and tasks that you trust. They can access
+mounted files, credentials and external services. Keep real secrets
+and private project definitions out of public repositories. Use mode
+`0700` for private directories and `0600` for private files.
+
+ocdev copies seed files into the guest. It does not encrypt them, rotate
+credentials or clean up external resources.
 
 ## Verification
 
-Run [the offline checks](development.md#run-the-checks) to validate the
-bundled projects and recipes. Validation does not clone a snapshot or run
+Run [the offline tests](development.md#run-the-checks) on the bundled
+projects and recipes. Validation does not clone a snapshot or run
 application tasks.
 
 ### Optional live tests
 
-The [live test instructions](development.md#optional-live-tests) require an
-isolated test server and a disposable source. Keep these tests away from
-existing development environments.
+Keep live tests away from existing development environments. Use an
+isolated test server with a disposable source. Follow the
+[live test instructions](development.md#optional-live-tests).

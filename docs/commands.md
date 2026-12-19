@@ -2,36 +2,37 @@
 
 [Start here](../README.md) · [Recipes](recipes.md) · [Troubleshooting](troubleshooting.md)
 
-[Find](#find-an-environment) · [Connect](#connect-to-an-environment) · [Create](#choose-a-source) · [Mounts](#host-files) · [Ports](#reach-an-app-from-the-host) · [Lifecycle](#stop-start-or-delete) · [Archives](#export-and-import) · [JSON](#json-for-automation)
+Run these commands on the host. For an Incus instance named `ocdev-demo`,
+use the short name `demo`. A name can contain up to 50 characters.
+Start with a letter and use only letters, digits and hyphens.
 
-Run these commands on the host. Use the short environment name `demo` for
-Incus instance `ocdev-demo`. Choose a name of up to 50 characters that starts
-with a letter and contains only letters, digits and hyphens.
+Put options after the command. With `create`, `shell` and `ssh`, use
+`--name=demo` or `-n=demo`. With `exec`, put the name directly after the
+command. To see the syntax for your version, run `ocdev --help`,
+`ocdev create --help` or `ocdev recipe --help`.
 
-Use `--name=demo` (or `-n=demo`) with commands such as `create`, `shell` and
-`ssh`. The `exec` command takes a positional name. Place options after the
-command. Use `ocdev --help`, `ocdev create --help` or `ocdev recipe --help` to
-check the syntax supported by your installed version.
+[Find](#find-an-environment) · [Connect](#connect-to-an-environment) · [Create](#choose-a-source) · [Mounts](#host-files) · [Ports](#reach-an-app-from-the-host) · [Stop or delete](#stop-start-or-delete) · [Archives](#export-and-import) · [JSON](#json-for-automation)
 
 ## Find an environment
 
-| Command | What it tells you |
+| Command | What it shows |
 | --- | --- |
-| `ocdev list` | Environments in the selected Incus project, their state and local SSH port |
-| `ocdev inspect demo --json` | Instance identity and, for recipe environments, setup state and UUID match |
-| `ocdev ports` | Locally allocated SSH and service ranges, including stale entries |
-| `ocdev bindings` | Extra ports explicitly bound with `bind` or `rebind` |
-| `ocdev doctor --json` | Whether Incus is reachable and which allocations refer to missing instances |
+| `ocdev list` | The environments in the selected Incus project, their state and their local SSH ports. |
+| `ocdev inspect demo --json` | You see the instance ID (UUID). For a recipe environment, you also see the setup status and whether the UUID matches the saved one. |
+| `ocdev ports` | The SSH and service ports that ocdev reserved locally, even for instances that no longer exist. |
+| `ocdev bindings` | The extra ports that you assigned with `bind` or `rebind`. |
+| `ocdev doctor --json` | Whether ocdev can reach Incus and which port reservations refer to missing instances. |
 
-The local allocation file and the Incus inventory can disagree. A failed
-lookup can display `DELETED` in the human `ports` table. Confirm with
-[read-only checks](troubleshooting.md#check-the-target-first) before acting.
+The local list of port reservations can differ from the list of instances
+in Incus. If an Incus query fails, the `ports` table can show `DELETED` for
+an instance that still exists. Before you change anything, run the
+[read-only commands](troubleshooting.md#check-the-target-first).
 
 ## Connect to an environment
 
-Use `shell` for an interactive login as `dev`. Use `ssh` to **print** the SSH
-command, service range and an SSH configuration snippet. Run the printed SSH
-command separately, using the port assigned on your host.
+Use `shell` to log in as `dev` through Incus. This interactive session
+works independently of SSH. Use `ssh` to print the SSH command, the
+range of service ports and an example SSH configuration.
 
 ```sh
 ocdev ssh --name=demo
@@ -39,12 +40,23 @@ ocdev shell --name=demo
 ```
 
 Fresh environments disable SSH password authentication. You need a key
-authorized for `dev`. If ocdev mounted your [`~/.ssh` directory](#host-files),
-the guest sees your host's `authorized_keys` file read-only. The direct
-Incus shell works independently of SSH. Run the printed SSH command on the
-Incus host. From another machine, replace `localhost` with its address.
+that the `dev` account accepts. If ocdev mounted your [`~/.ssh` directory](#host-files),
+the guest has read-only access to the host's `authorized_keys` file.
+
+To connect from the Incus host, run the printed SSH command with the assigned port.
+From another machine, replace `localhost` with the address of the Incus host.
 
 ### Run a command without a terminal
+
+The guest must already be running. Use the full command name `exec` because
+`ex` also matches `export`. ocdev runs the program as `dev` in `/home/dev`
+by default. To choose another directory, give `--cwd` the absolute path
+of an existing directory in the guest.
+
+Put `--` before the guest program. ocdev passes each argument that follows
+it literally. This applies to empty strings, `--help` and `--json` too.
+ocdev does not load shell startup files. For variable expansion or a
+pipeline in the guest, call a shell as in the last example.
 
 ```sh
 ocdev exec demo -- uname -a
@@ -53,76 +65,80 @@ printf 'hello\n' | ocdev exec demo -- cat
 ocdev exec demo -- sh -c 'printf "%s\n" "$HOME"'
 ```
 
-The guest must be running. Execution defaults to `/home/dev` and runs as
-`dev`. Use an existing absolute guest directory with `--cwd`. The required
-`--` separates ocdev options from the guest program. Every argument after it
-is passed literally, including empty strings, `--help` and `--json`. ocdev
-doesn't load shell startup files. Invoke a shell explicitly for expansion
-or pipelines inside the guest.
+Standard input, standard output, errors and exit status pass through
+directly. The command has no pseudo-terminal, automatic start, timeout
+or ocdev log.
 
-- Standard input, output, errors and exit status pass through directly. There
-  is no pseudo-terminal, automatic start, execution timeout or ocdev log.
-- On current `main`, concurrent `exec` sessions are allowed. Running state and
-  the pinned recipe UUID are checked before execution. The check and execution
-  are separate, and `exec` holds no lifecycle lock. Stop or delete can interrupt
-  a command. Coordinate setup, teardown and long-running work yourself.
-- Ctrl+C and SIGTERM interrupt the local client with exit status 130 and 143
-  respectively. The client gets two seconds to exit before forced cleanup.
-  **The guest process may still be running.** Check before repeating a command
-  that writes data. Use the full word `exec` because `ex` also matches `export`.
+On `main`, multiple `exec` sessions can run at the same time. Before each
+command, ocdev makes sure that the guest is running. For a recipe
+environment, it also compares the instance UUID with the saved UUID.
+
+Because `exec` holds no lock, the instance can change before the program
+starts. Coordinate setup and teardown with anyone who runs long jobs.
+Stopping or deleting the environment can interrupt those jobs.
+
+Ctrl+C and SIGTERM interrupt the local client with exit status 130 and
+143 respectively. The client has two seconds to exit before ocdev forces
+it to stop. The guest process can still be running. Before you repeat a
+command that writes data, make sure that the guest process stopped.
 
 ### Work on a repository
 
 The default [host mounts](#host-files) leave your project checkout on the
 host. To get a separate working copy in `demo`, choose an unused guest path.
-For example, clone ocdev itself and check the new working tree.
+This example clones ocdev itself and shows the state of the new working tree.
 
 ```sh
 ocdev exec demo -- git clone https://github.com/pigmej/ocdev.git /home/dev/ocdev
 ocdev exec demo --cwd /home/dev/ocdev -- git status
 ```
 
-For your own project, substitute its URL and directory. Commit and back up
-work you want to keep before deleting the environment. Uncommitted changes
-in the guest are independent of any checkout on the host.
+For your own project, substitute its URL and directory. Edits in the new
+working copy do not change your checkout on the host. Before you delete
+the environment, commit and back up the work you want to keep.
 
 ## Choose a source
 
-Each row below creates a **new** environment. Choose one row and an unused
-destination. The examples assume `base` already exists where a source is needed.
+Each example creates a new environment. Choose one command and an unused
+destination name. For the clone examples, you need an existing environment
+named `base`.
 
 | Starting point | Command |
 | --- | --- |
 | User defaults | `ocdev create --name=demo` |
-| Fresh image, ignoring the configured clone source | `ocdev create --name=demo --fresh` |
+| Fresh image regardless of the default clone source | `ocdev create --name=demo --fresh` |
 | Current contents of a running or stopped environment | `ocdev create --name=demo --from=base` |
 | Existing snapshot named `ready` | `ocdev create --name=demo --from=base/ready` |
 | Recipe or project | [Preview and create a recipe environment](recipes.md#preview-and-create) |
 
 A fresh launch uses the `default` and `ocdev` Incus profiles. If the `ocdev`
 profile is missing, ocdev creates it with nesting enabled for Docker.
-Provisioning installs SSH, Docker, Compose, Git, curl and sudo, and
-creates `dev` with the host user's UID and passwordless sudo. A second script
-tries to install uv, nvm, Node.js LTS and OpenCode. A warning from this step
-can leave a usable environment with some tools missing.
+The setup script installs SSH, Docker, Compose, Git, curl and sudo. It
+creates the `dev` account with your host user ID (UID) and passwordless
+sudo. A second script tries to install uv, nvm, Node.js LTS and OpenCode.
+If this script reports a warning, the environment can still work with
+some tools missing.
 
-A clone keeps the source filesystem and inherited disk mounts. ocdev replaces
-local proxy devices with a new standard set. The source stays up during a live
-copy, so in-flight writes can produce an inconsistent copy. For a known point
-in time, select an existing snapshot. Cloning requires a copy-on-write pool.
-ocdev rejects the `dir` storage driver to avoid a full copy.
+A clone keeps the source filesystem and its disk mounts. ocdev replaces
+the local proxy devices with a new standard set. Cloning requires a
+copy-on-write storage pool. To avoid a full copy, ocdev rejects the `dir`
+storage driver.
 
-Use `incus snapshot list ocdev-base` to check snapshot names. If you own the
-base and want to create a snapshot, `incus snapshot create ocdev-base ready`
-writes a new snapshot on that instance. Check available space and application
-consistency before taking one.
+During a live copy, the source keeps running. If an application writes
+data during the copy, the clone can contain inconsistent data. For a copy
+from a specific point in time, use an existing snapshot.
+
+To see snapshot names, run `incus snapshot list ocdev-base`.
+Before you take a snapshot, make sure that you have enough space and
+the application data is consistent. If you own the source and want a
+new snapshot, run `incus snapshot create ocdev-base ready`.
 
 ### User defaults
 
-Both fields in `~/.ocdev/config.json` are optional strings. To change only
-the image for fresh launches, check the alias first with
-`incus image info images:ubuntu/26.04`. If available, set `base_image`
-in your configuration. Preserve any other settings you use.
+The file `~/.ocdev/config.json` accepts two optional strings. To change the
+image for fresh environments, first run `incus image info images:ubuntu/26.04`.
+If that alias is available, set `base_image` as shown below. Keep any other
+values in your configuration.
 
 ```json
 {
@@ -140,26 +156,29 @@ To clone an existing snapshot by default, add a second field such as
 3. Otherwise a nonempty `default_base_source` selects a clone. An empty or
    omitted value selects the image. The built-in image is `images:ubuntu/25.10`.
 
-Check that the chosen image exists on your remote and supports Ubuntu-style
-provisioning. Invalid or unreadable configuration stops creation. Recipes
-select their own snapshot.
+Make sure that the image exists on your remote and supports Ubuntu-style
+setup. If ocdev cannot read the configuration or finds an invalid value,
+creation stops. Recipes select their own snapshot.
 
 ### Post-create script
 
-`ocdev create --name=demo --fresh --post-create=./setup.sh` copies a readable
-host script to the guest and runs it as `dev` after provisioning and mounting
-host files. A clone can also use `--post-create`. Use an executable script
-format with a shebang, for example `#!/bin/sh`.
+You can run a script as `dev` after ocdev sets up the guest and mounts the
+host files. Use a readable script on the host. Start it with a line that
+names the interpreter, such as `#!/bin/sh`.
 
-A failed custom script returns a nonzero status and keeps the environment and
-ports for debugging. Inspect the guest with `ocdev shell --name=demo` before
-deciding whether to rerun anything.
+For example, `ocdev create --name=demo --fresh --post-create=./setup.sh`
+copies the script into the guest and runs it. You can also use
+`--post-create` with a clone.
+
+If the script fails, ocdev returns a nonzero exit status. It keeps the
+environment and its ports so you can investigate. Before you run the
+script again, inspect the guest with `ocdev shell --name=demo`.
 
 ## Host files
 
-Fresh creation and import attach the following sources when they exist on the
-host and have the expected type. Paths map into the guest's `/home/dev`.
-Only `.gitconfig` is a file. The other sources are directories.
+When you create a fresh environment or import one, ocdev mounts host
+paths under `/home/dev`. It skips missing paths and paths of the wrong
+type. Only `.gitconfig` is a file. The other paths are directories.
 
 | Host | Guest | Access |
 | --- | --- | --- |
@@ -173,29 +192,36 @@ Only `.gitconfig` is a file. The other sources are directories.
 | `~/.local/share/opencode` | `/home/dev/.local/share/opencode` | Read and write |
 | `~/.local/state/opencode` | `/home/dev/.local/state/opencode` | Read and write |
 
-Files on writable mounts can change on the host immediately. Read-only files
-can still contain private material. Review the source and its devices before
-cloning, importing or running third-party tasks. The default mounts do not
-include a project checkout.
+When a guest writes to a shared directory, the change can appear on the
+host immediately. Even a read-only mount can expose private files. Before
+you clone an environment, import an archive or run third-party tasks,
+review the source and its devices. The default mounts do not include a
+project checkout.
 
 ## Reach an app from the host
 
-Run `ocdev ports` to find the actual allocations. SSH uses one host port
-forwarded to guest port 22. The ten service ports start at the SSH port plus
-100 and forward to the same guest ports. For example, SSH port 2210 gives
-service ports 2310–2319. The allocator starts at 2200 and steps by ten,
-skipping overlaps, host listeners and Incus proxies, including stopped owners.
+Run `ocdev ports` to see which ports ocdev reserved. One host port forwards
+SSH traffic to guest port 22. The ten service ports start 100 above the SSH
+port. Each forwards traffic to the same port number in the guest. For
+example, SSH port 2210 gives you service ports 2310–2319.
 
-The proxies forward TCP to `127.0.0.1` in the guest. If the application
-listens on a service port, use that port directly. For a guest web app
-listening on port 3000, use a dynamic binding to reach it at
-`http://localhost:8080` on the Incus host. Check that host port 8080 is
-[available](troubleshooting.md#binding-failed) first.
+ocdev looks for a free SSH port from 2200 in steps of ten. It skips
+overlapping ranges, ports in use on the host and ports that Incus proxies
+reserve. This includes proxies on stopped instances.
+
+The proxies forward TCP to `127.0.0.1` in the guest. If your app listens on
+a service port, use that port directly. Otherwise, you can bind a host port
+to the port that the app uses in the guest.
 
 > [!WARNING]
-> All standard and dynamic proxies listen on `0.0.0.0`. Restrict inbound
-> access on the host to trusted interfaces and networks. Check actual ports,
-> including custom bindings, when reviewing firewall rules.
+> Restrict inbound traffic to trusted interfaces and networks. All standard
+> and dynamic proxies listen on `0.0.0.0`. Review the firewall rules for
+> the ports in use on the host and for any custom bindings.
+
+For a binding, give the guest port first and the host port second.
+A single number uses the same port on both sides. In this example, the
+web app listens on guest port 3000. First make sure that host port 8080
+is [available](troubleshooting.md#binding-failed).
 
 ```sh
 ocdev bindings
@@ -203,53 +229,61 @@ ocdev bind --name=demo --port=3000:8080
 ocdev bind --name=demo --list
 ```
 
-The order is **guest port, then host port**. A single number uses the same
-port on both sides. To remove the mapping above, give `unbind` the host port
-only, using `ocdev unbind --name=demo --port=8080`.
+On the Incus host, open `http://localhost:8080` to reach the app.
+To remove the mapping, give `unbind` only the host port, as in
+`ocdev unbind --name=demo --port=8080`.
 
-To intentionally move that binding to another environment, use
-`ocdev rebind --name=other --port=3000:8080`. This removes the old binding
-before adding the new one. An add failure can leave the port unbound.
-[Check both endpoints](troubleshooting.md#binding-failed) before retrying.
+If you want to move a binding, plan for a possible interruption.
+ocdev removes the old binding first. If it cannot add the new one, the
+port can remain unbound. To move this binding to another environment,
+run `ocdev rebind --name=other --port=3000:8080`. If the move fails,
+[inspect both environments](troubleshooting.md#binding-failed) before you
+try again.
 
 ## Stop, start or delete
 
-`ocdev stop --name=demo` interrupts active work and keeps the environment's
-files and allocated ports. Resume it with `ocdev start --name=demo`. Check
-for active users and jobs first.
+Before you stop an environment, look for active users and jobs.
+`ocdev stop --name=demo` interrupts active work but keeps the files and
+reserved ports. To resume work, run `ocdev start --name=demo`.
 
-Preview deletion before removing an environment you own.
+Before you delete an environment that you own, inspect it and preview
+the deletion.
 
 ```sh
 ocdev inspect demo --json
 ocdev delete --name=demo --dry-run --json
 ```
 
-Check the target name, identity and any [recipe hooks](recipes.md#delete-an-environment).
-Only then use `ocdev delete --name=demo`. This removes the instance and its
-local filesystem and releases the allocation. Files written through host
-mounts and changes to external services can outlive the environment.
+Make sure that the name and instance ID match the environment you intend
+to remove. Review any [recipe hooks](recipes.md#delete-an-environment).
+Only then run `ocdev delete --name=demo`. This deletes the instance and
+its local filesystem and releases the ports. Changes to files on host
+mounts and to external services can survive deletion.
 
 ## Export and import
 
 > [!WARNING]
-> **Export can interrupt an existing environment.** It temporarily detaches
-> the known host mounts and standard proxies from the source. Restoration can
-> fail even if the archive succeeds. Avoid exporting an environment that needs
-> uninterrupted access. See [export recovery](troubleshooting.md#after-an-export).
+> Do not export an environment that needs uninterrupted access. During
+> export, ocdev temporarily detaches known host mounts and standard
+> proxies. It can fail to restore them even after it writes the archive.
+> See [export recovery](troubleshooting.md#after-an-export).
 
-For an environment you can take out of service, record its devices and
-bindings first. With a verified, unused output path, the export command is
-`ocdev export --name=demo --output=./demo.tar.gz`. The default path is
-`./demo.tar.gz`. The archive uses Incus `--instance-only` and omits snapshots.
-Keep it private. Custom devices and dynamic proxies may remain in the archive.
+If you can take the environment out of service, record its devices and
+bindings first. Choose an unused output path. To export the environment,
+run `ocdev export --name=demo --output=./demo.tar.gz`. The default path is
+`./demo.tar.gz`. ocdev uses the Incus flag `--instance-only` to omit snapshots.
+Keep the archive private because it can still contain custom devices and
+dynamic proxies.
 
-Import a trusted archive under a **new** name with
-`ocdev import --name=restored --file=./demo.tar.gz`. Import allocates new ports,
-replaces inherited proxies, removes known old host mounts, attaches available
-paths from this host and starts the guest. Host-side recipe records and run
-history live outside the archive. Check `ocdev inspect restored --json` and
-`ocdev ssh --name=restored` after import.
+To import a trusted archive, choose a new environment name. For example,
+run `ocdev import --name=restored --file=./demo.tar.gz`. ocdev assigns
+new ports and replaces the proxies from the archive. It removes known
+mounts from the old host and attaches the available paths on this host.
+Then it starts the guest.
+
+The host keeps recipe records and run history outside the archive. After
+import, run `ocdev inspect restored --json` and `ocdev ssh --name=restored`
+to see the instance and its connection details.
 
 ## JSON for automation
 
@@ -274,8 +308,8 @@ like this.
 comes from the local allocation file. Listing omits raw Incus configuration
 and does not initialize local state.
 
-On failure, check the nonzero exit status and read stderr. Stdout stays
+If the command returns a nonzero exit status, read stderr. Stdout stays
 empty. `list --json` writes plain error messages. Other JSON commands
 return an `error` object with `code`, `message` and sometimes `operationId`.
 A completed `doctor --json` report can still have `"ok": false`. See
-[diagnostic checks](troubleshooting.md#check-the-target-first).
+[diagnostic commands](troubleshooting.md#check-the-target-first).

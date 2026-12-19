@@ -4,10 +4,10 @@
 
 ## Build from a checkout
 
-Linux CI and release builds use Nim 2.4.x. The minimum compiler version is
-2.4.0. Install Atlas, Git, GNU Make and a C toolchain. The test suite also
-uses Bash, jq and binary utilities such as `strip`. Run these commands from
-the repository root.
+You need Nim 2.4.0 or newer. The Linux continuous integration (CI) and
+release builds use Nim 2.4.x. Install Atlas, Git, GNU Make and a C
+toolchain. The test suite also needs Bash, jq and utilities such as
+`strip`. Run these commands from the repository root.
 
 ```sh
 nim --version
@@ -27,20 +27,23 @@ unchanged. Neither binary needs Nim or Atlas at runtime.
 make check
 ```
 
-This is the same command CI runs after setup. It runs the offline suites,
-builds the release and debug CLIs, checks their embedded versions and validates
-all bundled recipe and project examples. Tests use private homes and compiled
-fake Incus executables. They do not need a daemon, an existing snapshot or
-network access after dependency setup.
+CI runs the same command after setup. It runs the offline tests and
+builds the release and debug versions of the CLI. It compares each
+binary's version with the expected version and tests all the example
+recipes and projects.
+
+The tests use private home directories and compiled programs that stand
+in for Incus. After you install the dependencies, the tests need no
+network access, Incus daemon or snapshot.
 
 | Target | Coverage |
 | --- | --- |
 | `make test` | All offline suites without the extra CLI version and public example checks |
 | `make test-version` | Minimal checkouts, Git and archive versions, overrides and post-strip behavior |
 | `make test-list-json` | The public list schema, error behavior and table compatibility |
-| `make test-create-config` | Image and clone selection, invalid settings and flag precedence |
+| `make test-create-config` | Image and clone selection, invalid configuration and flag precedence |
 | `make test-exec` | Raw I/O, argument handling, concurrent sessions and cancellation |
-| `make test-recipes` | Definitions, registry, CLI, engine, ownership and live-script behavior on fakes |
+| `make test-recipes` | Definitions, registry, CLI, engine, ownership and live test scripts with a fake Incus server |
 | `make bin/test_all && bin/test_all` | Unit tests for names, ports, creation and configuration |
 
 `make clean` removes the CLI, registered test binaries, object files and
@@ -49,37 +52,41 @@ Generated binaries and local Atlas dependencies stay out of version control.
 
 ## Change dependencies deliberately
 
-[`ocdev.nimble`](../cmd/ocdev/ocdev.nimble) declares requirements.
-[`atlas.lock`](../cmd/ocdev/atlas.lock) records exact Git revisions.
-`make dev-setup` calls `atlas rep` in `cmd/ocdev` and generates search paths in
-`nim.cfg` for packages in `deps/`. Global Nimble package lookup is disabled.
-Rerun setup after switching compiler versions or pulling a changed lock.
+[`ocdev.nimble`](../cmd/ocdev/ocdev.nimble) lists the requirements.
+[`atlas.lock`](../cmd/ocdev/atlas.lock) records the exact Git revisions
+of the packages. To restore them, `make dev-setup` calls `atlas rep` in
+`cmd/ocdev`. Atlas writes the search paths for packages in `deps/` to
+`nim.cfg`. This configuration disables the global Nimble package search.
 
-For an intentional update, edit the requirements if needed, then run the
-following steps with jq installed.
+After you switch compilers or pull a change to the lock file, run setup
+again. Tests of this process used Atlas 0.14.7 on Nim 2.4.0 and Atlas
+0.16.3 on Nim 2.4.4.
+
+To update dependencies, first install jq. If the requirements need to
+change, edit them before you run the update.
 
 ```sh
 make deps-update
 git diff -- cmd/ocdev/ocdev.nimble cmd/ocdev/atlas.lock
 ```
 
-Review every package URL, relative path and commit. The update target keeps
-only the dependency entries from `atlas pin` because the full pin can overwrite
-the project manifest on replay. Verify the reviewed lock with `make dev-setup`
-and `make check` in a clean checkout before publishing it. Keep `deps/` and
-`nim.cfg` local. Replay has been tested with Atlas 0.14.7 on Nim 2.4.0 and
-Atlas 0.16.3 on Nim 2.4.4.
+Review every package URL, relative path and commit in the diff.
+The update keeps only the dependency entries from `atlas pin`.
+Restoring the full output can overwrite the project manifest.
+
+Before you publish the lock file, run `make dev-setup` and `make check`
+in a clean checkout. Keep `deps/` and `nim.cfg` local.
 
 ## Find the code
 
-| If you are changing… | Start with |
+| What you want to change | Where to start |
 | --- | --- |
-| Command routing or output modes | [ocdev.nim](../cmd/ocdev/src/ocdev.nim) calls [recipe_cli.nim](../cmd/ocdev/src/recipe_cli.nim) before dispatching ordinary commands through Cligen. Test both human and JSON forms. |
-| Creation, lifecycle or archives | [commands.nim](../cmd/ocdev/src/commands.nim) selects the source and sequences Incus operations. [config.nim](../cmd/ocdev/src/config.nim) loads per-user defaults. |
-| Ports or mounts | [ports.nim](../cmd/ocdev/src/ports.nim) owns allocation and locking. [devices.nim](../cmd/ocdev/src/devices.nim) defines the mounts and proxy devices. |
-| Status and diagnostic data | [automation.nim](../cmd/ocdev/src/automation.nim) validates instance metadata and builds public projections. |
-| Recipe files and execution | [recipes.nim](../cmd/ocdev/src/recipes.nim) validates definitions and manages registration. [recipe_engine.nim](../cmd/ocdev/src/recipe_engine.nim) handles identity, operations, setup, tasks and services. |
-| Subprocess behavior | [recipe_exec.nim](../cmd/ocdev/src/recipe_exec.nim) bounds captured output. [exec_cli.nim](../cmd/ocdev/src/exec_cli.nim) and [exec_transport.nim](../cmd/ocdev/src/exec_transport.nim) handle direct execution and signals. |
+| Commands or output formats | [`ocdev.nim`](../cmd/ocdev/src/ocdev.nim) calls [`recipe_cli.nim`](../cmd/ocdev/src/recipe_cli.nim) before it passes ordinary commands to Cligen. Test both human-readable and JSON output. |
+| Creation, start, stop, deletion or archives | [`commands.nim`](../cmd/ocdev/src/commands.nim) selects the source and runs the Incus operations in order. [`config.nim`](../cmd/ocdev/src/config.nim) loads the defaults for each user. |
+| Ports or mounts | [`ports.nim`](../cmd/ocdev/src/ports.nim) reserves ports and manages locks. [`devices.nim`](../cmd/ocdev/src/devices.nim) defines the mounts and proxy devices. |
+| Status and diagnostics | [`automation.nim`](../cmd/ocdev/src/automation.nim) reads instance metadata, tests its format and selects the fields that the CLI displays. |
+| Recipes | [`recipes.nim`](../cmd/ocdev/src/recipes.nim) handles validation and registration. [`recipe_engine.nim`](../cmd/ocdev/src/recipe_engine.nim) manages instance identity, operation records, setup, tasks and services. |
+| Subprocesses | [`recipe_exec.nim`](../cmd/ocdev/src/recipe_exec.nim) limits how much output ocdev saves. [`exec_cli.nim`](../cmd/ocdev/src/exec_cli.nim) and [`exec_transport.nim`](../cmd/ocdev/src/exec_transport.nim) run commands directly and handle signals. |
 
 ### Add a test suite
 
@@ -90,8 +97,8 @@ existing suites in the [Makefile](../Makefile).
 $(eval $(call suite,widget))
 ```
 
-For a test that needs both the CLI and a compiled fake, use this declaration
-instead and place `fake_widget.nim` in `cmd/ocdev/tests/fixtures/`.
+If the test needs both the CLI and a compiled fake, put `fake_widget.nim`
+in `cmd/ocdev/tests/fixtures/`. Use this declaration instead.
 
 ```makefile
 $(eval $(call suite,widget,ocdev fake_widget,test-widget))
@@ -102,46 +109,52 @@ optional last argument registers `make test-widget`. The same declaration
 drives `make test`, `make check` and cleanup. Leave support modules such as
 [`test_support.nim`](../cmd/ocdev/tests/test_support.nim) unregistered.
 
-For lifecycle changes, check the fake's call log as well as final state.
-A temporary stop, detached proxy or write to an unrelated instance still
-counts as an interruption even if the final state looks identical.
+If you change how ocdev manages instances, inspect the calls to the fake
+as well as the final state. A temporary stop, a detached proxy and a write to an
+unrelated instance each count as an interruption. The final state
+alone can hide these actions.
 
 ## Build versions and releases
 
-Both CLI targets embed `git describe --tags --always --dirty`. An exact tag
-produces the tag name. Later commits include distance and a short hash.
-Tracked edits add `-dirty`. Untracked files do not affect the version. An
-untagged checkout uses a hash. Source archives, missing Git and direct Nim
-builds default to `dev`.
+Both CLI builds embed the result of `git describe --tags --always --dirty`.
+At a tag, the version is the tag name. Later commits add the number of
+commits since the tag and a short hash. Without a tag, Git supplies a hash.
+Changes to tracked files add `-dirty`. Untracked files do not affect the
+version.
 
-Use `make OCDEV_VERSION=v0.0.0-local` for an explicit override. A command-line
-value takes precedence over an exported environment value. Make invokes Nim
-on every build so its cache can account for changed versions and compiler
-flags. The manifest's package version is independent.
+Builds from source archives, builds without Git and direct Nim builds
+default to `dev`. To override the version, use `make OCDEV_VERSION=v0.0.0-local`.
+A value on the command line takes precedence over an exported environment
+variable. The package version in the manifest is independent.
 
-The [release workflow](../.github/workflows/release.yml) checks the tag against
-the binary, strips it and runs `make --old-file=bin/ocdev size-check` to avoid
-rebuilding the stripped artifact. The 2 MiB size target produces a warning.
-The Linux amd64 release contains a tar archive and a SHA-256 checksum file.
+Make runs Nim on every build so that its cache accounts for changes to
+the version or compiler flags. The [release workflow](../.github/workflows/release.yml)
+compares the tag with the version in the binary. It strips the binary and
+runs `make --old-file=bin/ocdev size-check` to avoid a rebuild. If the
+binary exceeds 2 MiB, the size test prints a warning. The Linux amd64
+release contains a tar archive and a SHA-256 checksum file.
 
 ## Optional live tests
 
 > [!WARNING]
-> Live tests create, modify and delete a disposable environment. Use the
-> offline suite for normal development. Skip live testing if isolation or
-> ownership cannot be established.
+> Use the offline suite for normal development. If you cannot establish
+> isolation and ownership, skip live tests. They create, change and delete
+> a disposable environment.
 
 Use a disposable Incus server with its own storage, network and host ports.
 A separate project alone cannot isolate host files or ports.
 
-1. Prepare a dedicated client configuration. Select an exclusive project
-   named `ocdev-test-…` with `features.profiles=true` and `user.ocdev-test=true`.
-   Keep other clients out of it for the duration of the test.
-2. Its only existing instance must be a disposable recipe source. Review the
-   source, snapshot, mounts, profiles, hooks and task. Exclude personal data,
-   shared volumes, production endpoints and host disks.
-3. Set the exact remote and project, absolute private paths and a harmless
-   declared task. The values below are placeholders for that isolated setup.
+1. Prepare a dedicated Incus client configuration.
+2. Select a project named `ocdev-test-…` with `features.profiles=true`
+   and `user.ocdev-test=true`. Keep other clients out of this project
+   throughout the test.
+3. Make sure that the only instance in the project is a disposable
+   source for the recipe.
+4. Review the source, snapshot, mounts, profiles, hooks and task. Exclude
+   personal data, shared volumes, production endpoints and host disks.
+5. Replace the example values below with the exact remote and project.
+   Use absolute paths to the private client configuration and recipe.
+   Choose a harmless task from the recipe.
 
 ```sh
 OCDEV_LIVE_TESTS=1 \
@@ -152,13 +165,17 @@ OCDEV_TEST_TASK=test \
 make test-live
 ```
 
-Add `OCDEV_TEST_SERVICES=1` to check services. To exercise legacy lifecycle
-and binding commands, use the same environment variables with
+To test services too, add `OCDEV_TEST_SERVICES=1`. For the older
+commands that manage instances and bindings, run
 `bash cmd/ocdev/tests/integration.sh` in place of `make test-live`.
+Use the same environment variables.
 
-Both scripts use [the shared guard](../cmd/ocdev/tests/live_guard.sh), a
-temporary home, inventory comparisons and a pinned clone UUID. The binding
-test binds a random port before rebinding it to the same owner. Cleanup runs
-normal recipe deletion and hooks. If ownership, inventory or cleanup is
-uncertain, inspect the reported project and temporary home. Never delete a
-resource based on a name or prefix alone.
+Both scripts use [the same safeguards](../cmd/ocdev/tests/live_guard.sh)
+and a temporary home directory. They compare the list of instances before
+and after the test. They save the clone's UUID to identify it. The binding
+test binds a random port and then binds it again to the same owner.
+Cleanup uses the normal recipe deletion process and runs its hooks.
+
+If ownership, the list of instances or cleanup is uncertain, inspect the
+reported project and temporary home directory. Never delete a resource
+based on its name or prefix alone.
