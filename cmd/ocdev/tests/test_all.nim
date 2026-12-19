@@ -165,67 +165,47 @@ suite "Port argument parsing":
 
 
 suite "Create source resolution":
-  test "plain create without config uses the remote image":
-    let result = resolveCreateCloneArg("", "", false)
-    check result.valid == true
-    check result.cloneArg == ""
+  test "plain create selects the default image":
+    case resolveCreateSource("", "", false)
+    of FreshImage(image): check image == BaseImage
+    else: fail()
 
-  test "plain create uses the configured clone source":
-    let result = resolveCreateCloneArg("", "", false, "custom-base/stable")
-    check result.valid == true
-    check result.cloneArg == "custom-base/stable"
+  test "fresh uses the selected image even with an invalid default source":
+    case resolveCreateSource("", "", true, "broken/source/path", "images:custom")
+    of FreshImage(image): check image == "images:custom"
+    else: fail()
 
-  test "explicit snapshot takes precedence over the default":
-    let result = resolveCreateCloneArg("custom-base/snap1", "", false, "default-base/stable")
-    check result.valid == true
-    check result.cloneArg == "custom-base/snap1"
+  test "configured and explicit live clones have a container":
+    for source in [resolveCreateSource("", "", false, "base"),
+                   resolveCreateSource("", "base", false, "other/snap")]:
+      case source
+      of LiveClone(container): check container == "base"
+      else: fail()
 
-  test "explicit clone source takes precedence over the default":
-    let result = resolveCreateCloneArg("", "custom-base/snap2", false, "default-base/stable")
-    check result.valid == true
-    check result.cloneArg == "custom-base/snap2"
+  test "snapshot defaults and both explicit forms resolve to the same pair":
+    for source in [resolveCreateSource("", "", false, "base/ready"),
+                   resolveCreateSource("base/ready", "", false, "other"),
+                   resolveCreateSource("", "base/ready", false, "other/point")]:
+      case source
+      of SnapshotClone(container, snapshot):
+        check container == "base"
+        check snapshot == "ready"
+      else: fail()
 
-  test "fresh create selects the remote image path":
-    let result = resolveCreateCloneArg("", "", true, "default-base/stable")
-    check result.valid == true
-    check result.cloneArg == ""
-
-  test "rejects conflicting source options":
-    let duplicate = resolveCreateCloneArg("base/snap", "other/snap", false)
-    check duplicate.valid == false
-    check duplicate.errMsg == "Use either --from-snapshot/--fromSnapshot or --from, not both"
-
-    let freshClone = resolveCreateCloneArg("base/snap", "", true)
-    check freshClone.valid == false
-    check freshClone.errMsg == "Use --fresh without --from-snapshot/--fromSnapshot or --from"
-
-suite "Clone source parsing":
-  test "parses live container source":
-    let result = parseCloneSource("existing-env")
-    check result.valid == true
-    check result.source.kind == cskContainer
-    check result.source.container == "existing-env"
-    check result.source.snapshot == ""
-
-  test "parses snapshot source":
-    let result = parseCloneSource("existing-env/snap0")
-    check result.valid == true
-    check result.source.kind == cskSnapshot
-    check result.source.container == "existing-env"
-    check result.source.snapshot == "snap0"
-
-  test "rejects malformed clone sources":
-    for value in @["", "/snapshot", "container/", "container/snapshot/extra"]:
-      let result = parseCloneSource(value)
-      check result.valid == false
-      check result.errMsg == "Invalid clone source. Use: container or container/snapshot"
-
-  test "rejects invalid source container names":
-    let result = parseCloneSource("123bad")
-    check result.valid == false
-    check result.errMsg == "Invalid source container name: Name must start with a letter"
-
-  test "treats live and snapshot sources differently":
-    let liveSource = parseCloneSource("existing-env")
-    let snapshotSource = parseCloneSource("existing-env/snap0")
-    check liveSource.source.kind != snapshotSource.source.kind
+  test "rejects malformed, conflicting and snapshot-only inputs with their diagnostics":
+    for (snap, source, fresh, message) in [
+      ("base/snap", "other/snap", false, "Use either --from-snapshot/--fromSnapshot or --from, not both"),
+      ("base/snap", "", true, "Use --fresh without --from-snapshot/--fromSnapshot or --from"),
+      ("", "123bad", false, "Invalid source container name: Name must start with a letter"),
+      ("base", "", false, "Invalid snapshot format. Use container/snapshot (e.g., mycontainer/initial)")]:
+      try:
+        discard resolveCreateSource(snap, source, fresh)
+        fail()
+      except ValueError as e:
+        check e.msg == message
+    for value in ["/snapshot", "container/", "container/snapshot/extra"]:
+      try:
+        discard resolveCreateSource("", value, false)
+        fail()
+      except ValueError as e:
+        check e.msg == "Invalid clone source. Use: container or container/snapshot"

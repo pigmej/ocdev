@@ -432,6 +432,26 @@ suite "Compiled CLI recipes":
         check not path.extractFilename.startsWith(".recipe-")
     check dirExists(pointer)
 
+  test "only snapshot clones query snapshots and each copy uses the selected source":
+    createDir(s.home / ".ocdev")
+    writeJson(s.home / ".ocdev/config.json", %*{"default_base_source": "missing/other"})
+    let initial = readJson(f.state)["ocdev-base"]
+    for (name, source) in [("live", "base"), ("point", "base/ready")]:
+      let before = f.calls().len
+      discard f.cli(@["create", name, "--fresh=false", "--from", source])
+      var copies, queries: seq[JsonNode]
+      for call in f.calls()[before .. ^1]:
+        case call[0].getStr
+        of "copy": copies.add(call)
+        of "snapshot": queries.add(call)
+        else: discard
+      check copies == @[%*["copy", "ocdev-" & source, "ocdev-" & name]]
+      if name == "live":
+        check queries.len == 0
+      else:
+        check queries == @[%*["snapshot", "list", "ocdev-base", "--format=csv"]]
+      check readJson(f.state)["ocdev-base"] == initial
+
   test "explicit recipe source ignores global defaults and rejects fresh override":
     createDir(s.home / ".ocdev")
     writeJson(s.home / ".ocdev/config.json", %*{"base_image": "images:synthetic", "default_base_source": "missing/other"})

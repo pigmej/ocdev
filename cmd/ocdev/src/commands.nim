@@ -40,52 +40,38 @@ proc parsePortArg*(portArg: string): tuple[containerPort, hostPort: int, valid: 
       return (0, 0, false, fmt"Port must be between {MinPort} and {MaxPort}")
     return (port, port, true, "")
 
-type
-  CloneSourceKind* = enum
-    cskContainer,
-    cskSnapshot
-  CloneSource* = object
-    kind*: CloneSourceKind
-    container*: string
-    snapshot*: string
+type CreateSource* = object
+  case
+  of FreshImage: image*: string
+  of LiveClone: container*: string
+  of SnapshotClone: parent*, snapshot*: string
 
-proc parseCloneSource*(`from`: string): tuple[source: CloneSource, valid: bool, errMsg: string] =
-  ## Parse clone source: "container" or "container/snapshot"
-  if `from`.len == 0:
-    return (CloneSource(), false, "Invalid clone source. Use: container or container/snapshot")
-
-  let parts = `from`.split('/')
-  if parts.len < 1 or parts.len > 2:
-    return (CloneSource(), false, "Invalid clone source. Use: container or container/snapshot")
-
-  let container = parts[0]
-  let snapshot = if parts.len == 2: parts[1] else: ""
-  if container.len == 0 or (parts.len == 2 and snapshot.len == 0):
-    return (CloneSource(), false, "Invalid clone source. Use: container or container/snapshot")
-
-  let (containerValid, containerMsg) = validateName(container)
-  if not containerValid:
-    return (CloneSource(), false, "Invalid source container name: " & containerMsg)
-
-  if parts.len == 1:
-    return (CloneSource(kind: cskContainer, container: container), true, "")
-
-  return (CloneSource(kind: cskSnapshot, container: container, snapshot: snapshot), true, "")
-
-proc resolveCreateCloneArg*(fromSnapshot, `from`: string, fresh: bool, defaultBaseSource = ""): tuple[cloneArg: string, valid: bool, errMsg: string] =
-  ## Resolve create-source precedence without performing provider work.
+func resolveCreateSource*(fromSnapshot, `from`: string, fresh: bool,
+                          defaultBaseSource = "", image = BaseImage): CreateSource =
+  ## Apply explicit flags before the configured defaults, without provider calls.
   if fromSnapshot.len > 0 and `from`.len > 0:
-    return ("", false, "Use either --from-snapshot/--fromSnapshot or --from, not both")
+    raise newException(ValueError, "Use either --from-snapshot/--fromSnapshot or --from, not both")
   if fresh and (fromSnapshot.len > 0 or `from`.len > 0):
-    return ("", false, "Use --fresh without --from-snapshot/--fromSnapshot or --from")
-  if fromSnapshot.len > 0:
-    return (fromSnapshot, true, "")
-  if `from`.len > 0:
-    return (`from`, true, "")
-  if fresh:
-    return ("", true, "")
-  return (defaultBaseSource, true, "")
+    raise newException(ValueError, "Use --fresh without --from-snapshot/--fromSnapshot or --from")
 
+  let source =
+    if fromSnapshot.len > 0: fromSnapshot
+    elif `from`.len > 0: `from`
+    else: defaultBaseSource
+  if fresh or source.len == 0:
+    return FreshImage(image: image)
+
+  let parts = source.split('/')
+  if parts.len > 2 or parts[0].len == 0 or (parts.len == 2 and parts[1].len == 0):
+    raise newException(ValueError, "Invalid clone source. Use: container or container/snapshot")
+  let (valid, msg) = validateName(parts[0])
+  if not valid:
+    raise newException(ValueError, "Invalid source container name: " & msg)
+  if parts.len == 2:
+    return SnapshotClone(parent: parts[0], snapshot: parts[1])
+  if fromSnapshot.len > 0:
+    raise newException(ValueError, "Invalid snapshot format. Use container/snapshot (e.g., mycontainer/initial)")
+  LiveClone(container: parts[0])
 
 const
   DynDevicePrefix = "dyn-"
@@ -468,132 +454,69 @@ proc checkPrerequisites(initialize = true): int =
   
   result = ord(ecSuccess)
 
-proc cmdCreate*(name: string, postCreate = "", fromSnapshot = "", `from` = "", fresh = false): int =
-  ## Create a new development container
-  ## 
-  ## Creates an Incus container with:
-  ## - SSH access on allocated port (2200, 2210, 2220, ...)
-  ## - Service ports (10 ports starting at corresponding 2300+)
-  ## - Host directory mounts (~/.config, ~/.opencode, ~/.claude, ~/.codex, ~/.omp, ~/.ssh, ~/.gitconfig)
-  ## - Docker-in-container support
-  ## - Dev user with matching UID and passwordless sudo
-  
-  let createConfig = try:
-    loadCreateConfig()
-  except CatchableError:
-    error("Invalid or unreadable " & (getOcdevDir() / "config.json") &
-      "; expected a JSON object with string base_image/default_base_source settings")
-    return ord(ecError)
-
-  # Check prerequisites
-  let prereq = checkPrerequisites()
-  if prereq != 0:
-    return prereq
-  
-  # Validate name
-  let (valid, msg) = validateName(name)
-  if not valid:
-    error("Invalid name: " & msg)
-    return ord(ecError)
-  
-  # Check post-create script if provided
-  if postCreate.len > 0:
-    if not fileExists(postCreate):
-      error("Post-create script not found: " & postCreate)
-      return ord(ecError)
-    let perms = getFilePermissions(postCreate)
-    if fpUserRead notin perms:
-      error("Post-create script not readable: " & postCreate)
-      return ord(ecError)
-  
+proc createClone(name, postCreate, sourceContainer, sourceDisplay, cloneFailure: string): int =
   let containerName = ContainerPrefix & name
-  let (cloneArg, createSourceValid, createSourceErr) = resolveCreateCloneArg(fromSnapshot, `from`, fresh, createConfig.defaultBaseSource)
-  if not createSourceValid:
-    error(createSourceErr)
+  # Check destination doesn't exist
+  if containerExists(name):
+    error("Container '" & name & "' already exists")
     return ord(ecError)
-  
-  if cloneArg.len > 0:
-    let (cloneSource, cloneValid, cloneErr) = parseCloneSource(cloneArg)
-    if not cloneValid:
-      error(cloneErr)
+
+  let sourceFullName = ContainerPrefix & sourceContainer
+  let sourceRef = ContainerPrefix & sourceDisplay
+  let (fastCloneOk, fastCloneErr) = checkFastCloneStorage(sourceFullName, sourceDisplay)
+  if not fastCloneOk:
+    error(fastCloneErr)
+    return ord(ecError)
+
+  # Allocate port
+  let (port, portErr) = allocatePortSafe(name)
+  if portErr.len > 0:
+    error(portErr)
+    return ord(ecError)
+  var keepPort = false
+  defer:
+    if not keepPort and confirmedAbsent(name): removePort(name)
+
+  var cleanup = initCleanup(containerName)
+
+  info(fmt"Cloning container from {sourceDisplay}...")
+
+  var exitCode = execCmd("incus copy " & quoteShell(sourceRef) & " " & quoteShell(containerName))
+  if exitCode != 0:
+    error(cloneFailure)
+    # A failed copy does not prove ownership of an instance with this name.
+    return ord(ecError)
+
+  # Reconfigure proxy devices with new ports
+  info(fmt"Configuring ports (SSH: {port})...")
+  exitCode = reconfigureProxyDevices(containerName, port)
+  if exitCode != 0:
+    cleanup.run()
+    return ord(ecError)
+
+  # Start container
+  info("Starting container...")
+  exitCode = execCmd("incus start " & quoteShell(containerName))
+  if exitCode != 0:
+    error("Failed to start container")
+    cleanup.run()
+    return ord(ecError)
+
+  # A failed user hook keeps the container and its reserved ports for debugging.
+  cleanup.cancel()
+  keepPort = true
+  if postCreate.len > 0:
+    info("Running post-create script...")
+    if not runPostCreateScript(containerName, name, postCreate):
       return ord(ecError)
 
-    if fromSnapshot.len > 0 and cloneSource.kind != cskSnapshot:
-      error("Invalid snapshot format. Use container/snapshot (e.g., mycontainer/initial)")
-      return ord(ecError)
+  let serviceBase = getServicePortBase(port)
+  let serviceEnd = serviceBase + ServicePortsCount - 1
+  success(fmt"Container '{name}' created from {sourceDisplay} (SSH: {port}, Services: {serviceBase}-{serviceEnd})")
+  return ord(ecSuccess)
 
-    if not containerExists(cloneSource.container):
-      error(fmt"Source container '{cloneSource.container}' not found")
-      return ord(ecNotFound)
-
-    if cloneSource.kind == cskSnapshot:
-      if not snapshotExists(cloneSource.container, cloneSource.snapshot):
-        error(fmt"Snapshot '{cloneSource.snapshot}' not found on container '{cloneSource.container}'")
-        return ord(ecNotFound)
-    elif containerRunning(cloneSource.container):
-      warn("Source container is running. Clone will proceed while the source stays running, but in-flight filesystem changes may not be fully consistent.")
-
-    # Check destination doesn't exist
-    if containerExists(name):
-      error("Container '" & name & "' already exists")
-      return ord(ecError)
-
-    let sourceFullName = ContainerPrefix & cloneSource.container
-    let sourceRef = if cloneSource.kind == cskSnapshot: sourceFullName & "/" & cloneSource.snapshot else: sourceFullName
-    let sourceDisplay = if cloneSource.kind == cskSnapshot: cloneSource.container & "/" & cloneSource.snapshot else: cloneSource.container
-    let (fastCloneOk, fastCloneErr) = checkFastCloneStorage(sourceFullName, sourceDisplay)
-    if not fastCloneOk:
-      error(fastCloneErr)
-      return ord(ecError)
-
-    # Allocate port
-    let (port, portErr) = allocatePortSafe(name)
-    if portErr.len > 0:
-      error(portErr)
-      return ord(ecError)
-    var keepPort = false
-    defer:
-      if not keepPort and confirmedAbsent(name): removePort(name)
-
-    var cleanup = initCleanup(containerName)
-
-    info(fmt"Cloning container from {sourceDisplay}...")
-
-    var exitCode = execCmd("incus copy " & quoteShell(sourceRef) & " " & quoteShell(containerName))
-    if exitCode != 0:
-      let cloneFailure = if cloneSource.kind == cskSnapshot: "Failed to clone from snapshot" else: "Failed to clone from container"
-      error(cloneFailure)
-      # A failed copy does not prove ownership of an instance with this name.
-      return ord(ecError)
-
-    # Reconfigure proxy devices with new ports
-    info(fmt"Configuring ports (SSH: {port})...")
-    exitCode = reconfigureProxyDevices(containerName, port)
-    if exitCode != 0:
-      cleanup.run()
-      return ord(ecError)
-
-    # Start container
-    info("Starting container...")
-    exitCode = execCmd("incus start " & quoteShell(containerName))
-    if exitCode != 0:
-      error("Failed to start container")
-      cleanup.run()
-      return ord(ecError)
-
-    # A failed user hook keeps the container and its reserved ports for debugging.
-    cleanup.cancel()
-    keepPort = true
-    if postCreate.len > 0:
-      info("Running post-create script...")
-      if not runPostCreateScript(containerName, name, postCreate):
-        return ord(ecError)
-
-    let serviceBase = getServicePortBase(port)
-    let serviceEnd = serviceBase + ServicePortsCount - 1
-    success(fmt"Container '{name}' created from {sourceDisplay} (SSH: {port}, Services: {serviceBase}-{serviceEnd})")
-    return ord(ecSuccess)
-  
+proc createFresh(name, postCreate, image: string): int =
+  let containerName = ContainerPrefix & name
   # Check container doesn't already exist
   if containerExists(name):
     error("Container '" & name & "' already exists")
@@ -613,10 +536,10 @@ proc cmdCreate*(name: string, postCreate = "", fromSnapshot = "", `from` = "", f
   
   var cleanup = initCleanup(containerName)
   
-  info(fmt"Creating fresh container '{name}' from {createConfig.baseImage} with SSH port {port}...")
+  info(fmt"Creating fresh container '{name}' from {image} with SSH port {port}...")
   
   # Launch container
-  var exitCode = execCmd("incus launch " & quoteShell(createConfig.baseImage) & " " & containerName &
+  var exitCode = execCmd("incus launch " & quoteShell(image) & " " & containerName &
                          " --profile default --profile " & ProfileName)
   if exitCode != 0:
     error("Failed to launch container")
@@ -691,6 +614,70 @@ proc cmdCreate*(name: string, postCreate = "", fromSnapshot = "", `from` = "", f
   let serviceEnd = serviceBase + ServicePortsCount - 1
   success(fmt"Container '{name}' created (SSH: {port}, Services: {serviceBase}-{serviceEnd})")
   result = ord(ecSuccess)
+
+proc checkSourceContainer(source: string): bool =
+  result = containerExists(source)
+  if not result:
+    error(fmt"Source container '{source}' not found")
+
+proc cmdCreate*(name: string, postCreate = "", fromSnapshot = "", `from` = "", fresh = false): int =
+  ## Create a new development container
+  ##
+  ## Creates an Incus container with:
+  ## - SSH access on allocated port (2200, 2210, 2220, ...)
+  ## - Service ports (10 ports starting at corresponding 2300+)
+  ## - Host directory mounts (~/.config, ~/.opencode, ~/.claude, ~/.codex, ~/.omp, ~/.ssh, ~/.gitconfig)
+  ## - Docker-in-container support
+  ## - Dev user with matching UID and passwordless sudo
+
+  let createConfig = try:
+    loadCreateConfig()
+  except CatchableError:
+    error("Invalid or unreadable " & (getOcdevDir() / "config.json") &
+      "; expected a JSON object with string base_image/default_base_source settings")
+    return ord(ecError)
+
+  # Check prerequisites
+  let prereq = checkPrerequisites()
+  if prereq != 0:
+    return prereq
+
+  # Validate name
+  let (valid, msg) = validateName(name)
+  if not valid:
+    error("Invalid name: " & msg)
+    return ord(ecError)
+
+  # Check post-create script if provided
+  if postCreate.len > 0:
+    if not fileExists(postCreate):
+      error("Post-create script not found: " & postCreate)
+      return ord(ecError)
+    let perms = getFilePermissions(postCreate)
+    if fpUserRead notin perms:
+      error("Post-create script not readable: " & postCreate)
+      return ord(ecError)
+
+  let source = try:
+    resolveCreateSource(fromSnapshot, `from`, fresh, createConfig.defaultBaseSource, createConfig.baseImage)
+  except ValueError as e:
+    error(e.msg)
+    return ord(ecError)
+
+  case source
+  of FreshImage(image):
+    createFresh(name, postCreate, image)
+  of LiveClone(container):
+    if not checkSourceContainer(container): return ord(ecNotFound)
+    if containerRunning(container):
+      warn("Source container is running. Clone will proceed while the source stays running, but in-flight filesystem changes may not be fully consistent.")
+    createClone(name, postCreate, container, container, "Failed to clone from container")
+  of SnapshotClone(container, snapshot):
+    if not checkSourceContainer(container): return ord(ecNotFound)
+    if not snapshotExists(container, snapshot):
+      error(fmt"Snapshot '{snapshot}' not found on container '{container}'")
+      return ord(ecNotFound)
+    createClone(name, postCreate, container, container & "/" & snapshot, "Failed to clone from snapshot")
 
 proc listJson(): int =
   ## Project Incus metadata onto a small, stable public schema.
