@@ -31,9 +31,18 @@ report=$(ocdev doctor --json) && printf '%s\n' "$report" | jq -e '.ok == true'
 | `incus.executable` fails | Make sure that the `incus` client is on this user's `PATH`. |
 | `incus.connection` succeeds | `instance_count` includes other instances visible in the selected project. |
 | `ports.allocations` fails | Compare `missing_instances` with `incus list` for the selected remote and project. A local port reservation can outlast an instance. |
+| `ports.conflicts` fails | Look in `issues` for a repeated name (`duplicate_name`) or two reservations that share a port (`overlap`). Compare both names and the reported port with `ocdev ports --json`. |
+| `devices.standard` reports `missing_proxy` or `invalid_proxy` | Compare the named proxy's `listen`, `connect` and `bind` settings with the reserved ports. SSH should forward to guest port 22. Service ports should forward to the same number in the guest. |
+| `devices.standard` reports `invalid_mount` | Compare the device type and guest path with the [host file guide](commands.md#host-files). The SSH and Git configuration mounts must be read-only. Optional mounts may be absent. |
+| `devices.standard` reports `metadata_unavailable` | Incus did not return usable device details. Inspect the instance and its profiles before assuming a device is missing. |
 | `incus.metadata_and_ports` fails | Run `incus list` and `ocdev ports --json` separately. This helps distinguish an Incus error from an invalid local record. |
 | `ports` shows `UNKNOWN` | The lookup failed or returned invalid data. Check `incus list` and retry. The displayed ports come from local reservations. |
 | `ports` shows `DELETED` | The selected Incus project did not list this instance. Verify the remote, project and account before you change the reservation. |
+
+For example, `incus config show ocdev-demo --expanded` shows the devices
+for `demo`, including those from profiles. Keep that output private.
+The doctor checks devices for environments with local reservations.
+It does not check whether a service inside a guest is accepting connections.
 
 Do not delete an instance or release a port based on this table alone.
 If you use a different remote, project or host account, an existing

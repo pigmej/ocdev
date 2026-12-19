@@ -21,7 +21,7 @@ command. To see the syntax for your version, run `ocdev --help`,
 | `ocdev inspect demo --json` | You see the instance ID (UUID). For a recipe environment, you also see the setup status and whether the UUID matches the saved one. |
 | `ocdev ports` | The SSH and service ports that ocdev reserved locally, even for instances that no longer exist. |
 | `ocdev bindings` | The extra ports that you assigned with `bind` or `rebind`. |
-| `ocdev doctor --json` | Whether ocdev can reach Incus and which port reservations refer to missing instances. |
+| `ocdev doctor --json` | Check Incus access, reservations, standard proxies and known mounts without changing them. |
 
 The `ports` table shows `DELETED` when a valid Incus listing omits an
 environment that still has a local reservation. If the lookup fails, the

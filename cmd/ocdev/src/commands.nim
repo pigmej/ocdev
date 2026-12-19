@@ -1,7 +1,7 @@
 ## Command implementations for ocdev
 import std/[os, osproc, strutils, strformat, posix, json, tempfiles, tables]
 import config, output, container, ports, devices, profile, provision, postinstall
-from automation import queryStatuses
+from automation import queryInventory
 
 const
   MinPort = 1
@@ -704,9 +704,9 @@ proc cmdPorts*(): int =
       if port != 0: result.add((parts[0], port))
   if rows.len == 0: return ord(ecSuccess)
 
-  var statuses: Table[string, string]
+  var instances: Table[string, JsonNode]
   try:
-    statuses = queryStatuses().byName
+    instances = queryInventory()
   except IOError:
     error("Could not read instance status from Incus. Showing local reservations only.")
     result = ord(ecError)
@@ -714,8 +714,8 @@ proc cmdPorts*(): int =
     let fullName = ContainerPrefix & name
     let status =
       if result != ord(ecSuccess): "UNKNOWN"
-      elif not statuses.hasKey(fullName): "DELETED"
-      elif statuses[fullName].toUpperAscii() == "RUNNING": "RUNNING"
+      elif not instances.hasKey(fullName): "DELETED"
+      elif instances[fullName]["status"].getStr.toUpperAscii() == "RUNNING": "RUNNING"
       else: "STOPPED"
     let serviceBase = getServicePortBase(port)
     let services = fmt"{serviceBase}-{serviceBase + ServicePortsCount - 1}"

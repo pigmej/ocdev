@@ -5,7 +5,7 @@ import config, output, ports
 func mount(name, path: string, kind = pcDir, readOnly = false): auto =
   (name: name, source: path, guest: "/home/dev/" & path, kind: kind, readOnly: readOnly)
 
-const HostMounts = [
+const HostMounts* = [
   mount("host-config", ".config"),
   mount("host-opencode", ".opencode"),
   mount("host-claude", ".claude"),
@@ -54,6 +54,12 @@ proc removeArchiveDevices*(containerName: string, names: openArray[string]) =
 const SshProxy = "ssh-proxy"
 func serviceProxy(index: int): string = "svc-proxy-" & $index
 
+iterator standardProxies*(sshPort: int): tuple[name: string, host, guest: int] =
+  yield (SshProxy, sshPort, 22)
+  let base = getServicePortBase(sshPort)
+  for i in 0 ..< ServicePortsCount:
+    yield (serviceProxy(i), base + i, base + i)
+
 func standardProxyNames*(): seq[string] =
   result = @[SshProxy]
   for i in 0 ..< ServicePortsCount: result.add(serviceProxy(i))
@@ -63,15 +69,11 @@ proc addProxy(containerName, device: string, hostPort, guestPort: int): int =
           fmt"listen=tcp:0.0.0.0:{hostPort} connect=tcp:127.0.0.1:{guestPort} bind=host")
 
 proc addProxyDevices*(containerName: string, sshPort: int): int =
-  result = addProxy(containerName, SshProxy, sshPort, 22)
-  if result != 0:
-    error("Failed to add SSH proxy device")
-    return
-  let base = getServicePortBase(sshPort)
-  for i in 0 ..< ServicePortsCount:
-    result = addProxy(containerName, serviceProxy(i), base + i, base + i)
+  for proxy in standardProxies(sshPort):
+    result = addProxy(containerName, proxy.name, proxy.host, proxy.guest)
     if result != 0:
-      error(fmt"Failed to add service proxy device {i}")
+      if proxy.name == SshProxy: error("Failed to add SSH proxy device")
+      else: error(fmt"Failed to add service proxy device {proxy.host - getServicePortBase(sshPort)}")
       return
 
 const

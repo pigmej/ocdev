@@ -164,15 +164,15 @@ suite "Compiled CLI recipes":
     let allocations = "base:2200\nexisting:2210\n"
     writeFile(dir / "ports", allocations)
     let protected = readJson(f.state)
+    protected["ocdev-base"]["expanded_devices"] = expectedProxies(2200)
     protected["ocdev-base"]["expanded_devices"]["host-config"] = %*{"type": "disk", "path": "/home/dev/.config"}
     protected["ocdev-base"]["snapshots"] = %*["ready"]
     protected["ocdev-existing"] = %*{"name": "ocdev-existing", "status": "Stopped",
       "config": {"volatile.uuid": "existing-uuid"}, "snapshots": ["saved"],
-      "expanded_devices": {
-        "ssh-proxy": {"type": "proxy", "listen": "tcp:0.0.0.0:2210"},
-        "svc-proxy-0": {"type": "proxy", "listen": "tcp:0.0.0.0:2310"},
-        "dyn-8080": {"type": "proxy", "listen": "tcp:0.0.0.0:8080", "connect": "tcp:127.0.0.1:3000"},
-        "host-ssh": {"type": "disk", "path": "/home/dev/.ssh"}}}
+      "expanded_devices": expectedProxies(2210)}
+    let existing = protected["ocdev-existing"]["expanded_devices"]
+    existing["dyn-8080"] = %*{"type": "proxy", "listen": "tcp:0.0.0.0:8080", "connect": "tcp:127.0.0.1:3000"}
+    existing["host-ssh"] = expectedDisk("/old/home", ".ssh")
     writeJson(f.state, protected)
     check f.cli(@["list"]).len == 2
     check f.cli(@["inspect", "existing"])["identityMatches"].getBool
@@ -685,6 +685,58 @@ suite "Compiled CLI recipes":
       check not report["ok"].getBool
       check report["checks"][1] == %*{"id": "incus.connection", "ok": true, "instance_count": 3}
       check report["checks"][2] == %*{"id": "ports.allocations", "ok": false, "missing_instances": ["gone"]}
+
+  test "doctor identifies duplicate allocations and collisions across port ranges":
+    let dir = s.home / ".ocdev"
+    createDir(dir)
+    writeFile(dir / "ports", "base:2200\nbase:2500\nssh:2301\nsvc:2205\n")
+    for args in [@["doctor"], @["doctor", "--json"]]:
+      let report = parseJson(f.statusCommand(args))
+      check not report["ok"].getBool
+      check report["checks"][2]["missing_instances"] == %*["ssh", "svc"]
+      check report["checks"][3] == %*{"id": "ports.conflicts", "ok": false, "issues": [
+        {"name": "base", "reason": "duplicate_name"},
+        {"name": "ssh", "reason": "overlap", "other": "base", "port": 2301},
+        {"name": "svc", "reason": "overlap", "other": "base", "port": 2305}]}
+    check not pathExists(dir / ".lock")
+
+  test "doctor checks expanded devices without guessing optional mounts or disclosing sources":
+    createDir(s.home / ".ocdev")
+    writeFile(s.home / ".ocdev/ports", "base:2200\n")
+    let state = readJson(f.state)
+    let instance = state["ocdev-base"]
+    instance["devices"] = newJObject() # All the working devices come from a profile.
+    let devices = expectedProxies(2200)
+    devices["custom"] = %*{"type": "disk", "source": "private-sentinel"}
+    devices["host-ssh"] = expectedDisk("/private-sentinel", ".ssh")
+    devices["ssh-proxy"].delete("bind") # Incus defaults to host.
+    instance["expanded_devices"] = devices
+    writeJson(f.state, state)
+    check parseJson(f.statusCommand(@["doctor"]))["ok"].getBool
+    devices["ssh-proxy"]["connect"] = %"tcp:127.0.0.1:2222"
+    devices["svc-proxy-0"]["listen"] = %"tcp:0.0.0.0:2301"
+    devices.delete("svc-proxy-9")
+    devices["host-config"] = %*{"type": "disk", "path": "/wrong"}
+    devices["host-ssh"].delete("readonly")
+    writeJson(f.state, state)
+    for args in [@["doctor"], @["doctor", "--json"]]:
+      let report = parseJson(f.statusCommand(args))
+      check not report["ok"].getBool
+      check report["checks"][4] == %*{"id": "devices.standard", "ok": false, "issues": [
+        {"name": "base", "device": "ssh-proxy", "reason": "invalid_proxy"},
+        {"name": "base", "device": "svc-proxy-0", "reason": "invalid_proxy"},
+        {"name": "base", "device": "svc-proxy-9", "reason": "missing_proxy"},
+        {"name": "base", "device": "host-config", "reason": "invalid_mount"},
+        {"name": "base", "device": "host-ssh", "reason": "invalid_mount"}]}
+      check readJson(f.state) == state
+    for missing in [true, false]:
+      if missing: instance.delete("expanded_devices")
+      else: instance["expanded_devices"] = newJArray()
+      writeJson(f.state, state)
+      let report = parseJson(f.statusCommand(@["doctor", "--json"]))
+      check not report["ok"].getBool
+      check report["checks"][4]["issues"] == %*[{"name": "base", "reason": "metadata_unavailable"}]
+      check "RUNNING" in f.statusCommand(@["ports"])
 
   test "empty allocations skip human queries and JSON reads do not create state":
     let dir = s.home / ".ocdev"
