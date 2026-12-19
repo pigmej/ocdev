@@ -40,7 +40,8 @@ This is especially useful when you need to run **complex projects requiring mult
 
 ## Installation
 
-Build from source with Nim and Atlas installed (release binaries need neither).
+Linux CI tests source builds with Nim 2.2.x and 2.4.x. Install Nim and Atlas
+to build locally. Release binaries need neither tool.
 Atlas installs the dependencies declared in `cmd/ocdev/ocdev.nimble` into the
 project-local `cmd/ocdev/deps/` directory:
 
@@ -76,7 +77,7 @@ exactly `v0.3.0`; existing release tags and published assets are not changed.
 
 ## Testing
 
-After `make dev-setup`, run `make test` on Linux. The unit and integration tests
+After `make dev-setup`, run `make test` on Linux with Bash and jq installed. The unit and integration tests
 are written in Nim and use compiled fake Incus executables; they require neither
 Python nor a live Incus daemon. Test binaries are built into `bin/` using the
 same project-local Atlas dependencies as ocdev. Version regression tests also
