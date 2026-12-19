@@ -29,12 +29,16 @@ proc configure(f: Fixture; value: JsonNode) =
     writeFile(f.config, if value.kind == JString: value.getStr else: $value)
 
 proc invoke(f: Fixture; jsonMode: bool; args: seq[string] = @[];
-            configError = false): seq[seq[string]] =
+            configError = false; diagnostic = ""): seq[seq[string]] =
   if pathExists(f.calls): removeFile(f.calls)
   let r = f.sandbox.run(binary, @["create", "--name=check"] & args &
     (if jsonMode: @["--json"] else: @[]), timeoutMs = 10000)
   checkpoint("create " & $args & " json=" & $jsonMode & " stderr: " & r.error)
   check r.code != 0 # every successful selection reaches a deliberately failed backend
+  if diagnostic.len > 0:
+    check r.code == 1
+    if not jsonMode:
+      check r.error.strip() == "[ERROR] " & diagnostic
   if jsonMode:
     check r.output == ""
     check "private-backend-sentinel" notin r.error
@@ -126,12 +130,19 @@ suite "Create config with compiled fake Incus":
   test "invalid default source and conflicting flags never contact Incus":
     for jsonMode in [false, true]:
       f.configure(%*{"default_base_source": "bad/source/extra"})
-      check f.invoke(jsonMode).len == 0
+      let malformed = "Invalid clone source. Use: container or container/snapshot"
+      check f.invoke(jsonMode, diagnostic = malformed).len == 0
       f.configure(settings)
+      for source in ["base/", "/point", "base/point/extra"]:
+        check f.invoke(jsonMode, @["--from", source], diagnostic = malformed).len == 0
+      check f.invoke(jsonMode, @["--from-snapshot", "base"],
+        diagnostic = "Invalid snapshot format. Use container/snapshot (e.g., mycontainer/initial)").len == 0
       for flag in ["--from", "--from-snapshot"]:
         for fresh in ["--fresh", "--fresh=true"]:
-          check f.invoke(jsonMode, @[fresh, flag, "explicit-base/point"]).len == 0
-      check f.invoke(jsonMode, @["--from", "base/one", "--from-snapshot", "base/two"]).len == 0
+          check f.invoke(jsonMode, @[fresh, flag, "explicit-base/point"],
+            diagnostic = "Use --fresh without --from-snapshot/--fromSnapshot or --from").len == 0
+      check f.invoke(jsonMode, @["--from", "base/one", "--from-snapshot", "base/two"],
+        diagnostic = "Use either --from-snapshot/--fromSnapshot or --from, not both").len == 0
 
   test "FIFO config is rejected promptly without contacting Incus":
     for jsonMode in [false, true]:

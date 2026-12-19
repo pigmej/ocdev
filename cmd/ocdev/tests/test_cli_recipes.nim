@@ -1,5 +1,5 @@
 ## Black-box CLI tests; only the compiled fixture is on PATH.
-import std/[os, json, strutils, unittest, posix]
+import std/[os, json, strutils, unittest, posix, sequtils]
 import test_support
 
 disableParamFiltering()
@@ -54,12 +54,199 @@ proc calls(f: Fixture): seq[JsonNode] =
     for line in readFile(f.sandbox.home / "calls").splitLines():
       if line.len > 0: result.add(parseJson(line))
 
+# Expected devices are independent of the production table and port helpers.
+const MountCases = [
+  ("host-config", ".config"), ("host-opencode", ".opencode"), ("host-claude", ".claude"),
+  ("host-codex", ".codex"), ("host-omp", ".omp"), ("host-ssh", ".ssh"),
+  ("host-gitconfig", ".gitconfig"), ("host-oc-share", ".local/share/opencode"),
+  ("host-oc-state", ".local/state/opencode")]
+
+proc populateHome(home: string) =
+  for (_, path) in MountCases:
+    if path == ".gitconfig": writeFile(home / path, "")
+    else: createDir(home / path)
+
+proc expectedDisk(home, path: string): JsonNode =
+  result = %*{"type": "disk", "source": home / path, "path": "/home/dev/" & path, "shift": "true"}
+  if path in [".ssh", ".gitconfig"]: result["readonly"] = %"true"
+
+proc expectedProxies(ssh: int): JsonNode =
+  result = newJObject()
+  for i in -1 .. 9:
+    let name = if i < 0: "ssh-proxy" else: "svc-proxy-" & $i
+    let port = if i < 0: ssh else: ssh + 100 + i
+    let target = if i < 0: 22 else: port
+    result[name] = %*{"type": "proxy", "listen": "tcp:0.0.0.0:" & $port,
+      "connect": "tcp:127.0.0.1:" & $target, "bind": "host"}
+
+proc deviceChanges(calls: seq[JsonNode], instance: string): seq[string] =
+  for call in calls:
+    if call[0].getStr == "config" and call[1].getStr == "device" and call[2].getStr in ["add", "remove"]:
+      check call[3].getStr == instance
+      result.add(call[2].getStr & " " & call[4].getStr)
+    elif call[0].getStr == "export": result.add("export")
+    elif call == %*["exec", instance, "--", "bash", "/tmp/provision.sh"]: result.add("provision")
+
+const PortsHeader = "NAME                 SSH      SERVICES        STATUS\n"
+
+proc statusCommand(f: Fixture, args: seq[string], listings = 1, errorCode = ""): string =
+  let path = f.sandbox.home / ".ocdev/ports"
+  let exists = fileExists(path)
+  let contents = if exists: readFile(path) else: ""
+  let before = f.calls().len
+  let r = f.sandbox.run(binary, args)
+  checkpoint("status command " & $args & ": " & r.error)
+  check "private-sentinel" notin r.output & r.error
+  let calls = f.calls()[before .. ^1]
+  check calls.len == listings
+  for call in calls: check call == %*["list", "--format=json"]
+  check fileExists(path) == exists
+  if exists: check readFile(path) == contents
+  if errorCode.len > 0:
+    check r.code != 0
+    check r.output == ""
+    check parseJson(r.error)["error"]["code"].getStr == errorCode
+  else:
+    check r.code == 0
+    check r.error == ""
+  r.output
+
+proc checkFailedDoctor(f: Fixture) =
+  for args in [@["doctor"], @["doctor", "--json"]]:
+    let report = parseJson(f.statusCommand(args))
+    check not report["ok"].getBool
+    check report["checks"].elems[^1] == %*{"id": "incus.metadata_and_ports", "ok": false}
+
+proc liveScript(f: Fixture; script: string; scenario = "success"): RunResult =
+  # Bash gets only the utilities it needs and the compiled fake. Never inherit
+  # a real Incus command or the caller's client configuration.
+  let s = f.sandbox
+  for tool in ["jq", "mktemp", "rm"]:
+    let dest = s.home / tool
+    if not fileExists(dest): createSymlink(findExe(tool), dest)
+  let conf = s.home / "incus-test"
+  createDir(conf)
+  writeFile(conf / "config.yml", "")
+  s.env["TMPDIR"] = s.home
+  s.env["OCDEV_LIVE_TESTS"] = "1"
+  s.env["OCDEV_TEST_TARGET"] = "fixture:ocdev-test-cli"
+  s.env["OCDEV_TEST_INCUS_CONF"] = conf
+  s.env["OCDEV_TEST_BINARY"] = binary
+  s.env["OCDEV_TEST_RECIPE"] = f.recipe
+  s.env["OCDEV_TEST_TASK"] = "test"
+  s.env["FAKE_LIVE"] = scenario
+  if scenario == "missing": s.env.del("OCDEV_TEST_TARGET")
+  f.definition["hooks"] = newJObject()
+  if scenario == "task-failed": f.definition["tasks"]["test"]["command"] = %"FAIL"
+  f.persist()
+  result = s.run(findExe("bash"), @["cmd/ocdev/tests/" & script])
+  checkpoint result.error
+
 suite "Compiled CLI recipes":
   setup:
     let f = newFixture()
     let s = f.sandbox
   teardown:
     s.close()
+
+  test "existing running and stopped environments survive reads, creation and cleanup":
+    let dir = s.home / ".ocdev"
+    createDir(dir / "environments")
+    let record = dir / "environments/existing.json"
+    let digest = f.cli(@["recipe", "validate", f.recipe])["digest"]
+    writeJson(record, %*{"name": "existing", "uuid": "existing-uuid", "recipe": f.definition,
+      "digest": digest, "project": nil, "setupStatus": "complete"})
+    let original = readFile(record)
+    let allocations = "base:2200\nexisting:2210\n"
+    writeFile(dir / "ports", allocations)
+    let protected = readJson(f.state)
+    protected["ocdev-base"]["expanded_devices"]["host-config"] = %*{"type": "disk", "path": "/home/dev/.config"}
+    protected["ocdev-base"]["snapshots"] = %*["ready"]
+    protected["ocdev-existing"] = %*{"name": "ocdev-existing", "status": "Stopped",
+      "config": {"volatile.uuid": "existing-uuid"}, "snapshots": ["saved"],
+      "expanded_devices": {
+        "ssh-proxy": {"type": "proxy", "listen": "tcp:0.0.0.0:2210"},
+        "svc-proxy-0": {"type": "proxy", "listen": "tcp:0.0.0.0:2310"},
+        "dyn-8080": {"type": "proxy", "listen": "tcp:0.0.0.0:8080", "connect": "tcp:127.0.0.1:3000"},
+        "host-ssh": {"type": "disk", "path": "/home/dev/.ssh"}}}
+    writeJson(f.state, protected)
+    check f.cli(@["list"]).len == 2
+    check f.cli(@["inspect", "existing"])["identityMatches"].getBool
+    check f.cli(@["inspect", "base"])["uuid"].getStr == "base-uuid"
+    check f.cli(@["ports"])[1]["status"].getStr == "Stopped"
+    check f.cli(@["ssh", "base"])["ssh_port"].getInt == 2200
+    check f.cli(@["doctor"])["ok"].getBool
+    discard f.create()
+    discard f.cli(@["delete", "demo"])
+    s.env["FAIL_START"] = "1"
+    discard f.cli(@["create", "retry", "--from", "base/ready"], ok = false)
+    check readJson(f.state) == protected
+    check readFile(record) == original
+    check readFile(dir / "ports") == allocations
+    for call in f.calls():
+      let action = call[0].getStr
+      case action
+      of "list", "info", "query", "snapshot": discard
+      of "copy": check call[2].getStr in ["ocdev-demo", "ocdev-retry"]
+      of "config": check call[3].getStr in ["ocdev-demo", "ocdev-retry"]
+      of "start", "stop", "exec": check call[1].getStr in ["ocdev-demo", "ocdev-retry"]
+      of "delete": check call[call.len - 1].getStr in ["ocdev-demo", "ocdev-retry"]
+      else: fail()
+
+  test "both live scripts refuse unverified projects before any write":
+    for script in ["recipe_smoke.sh", "integration.sh"]:
+      for scenario in ["missing", "unmarked", "host-disk"]:
+        check f.liveScript(script, scenario).code != 0
+    for call in f.calls(): check call[0].getStr in ["remote", "project", "query", "list"]
+
+  test "both live scripts create and remove only a verified disposable clone":
+    let before = readJson(f.state)
+    for script in ["recipe_smoke.sh", "integration.sh"]:
+      let offset = f.calls().len
+      check f.liveScript(script).code == 0
+      var created = ""
+      var deletes = 0
+      for call in f.calls()[offset .. ^1]:
+        if call[0].getStr == "copy": created = call[2].getStr
+        if call[0].getStr == "delete":
+          check call == %*["delete", created]
+          inc deletes
+      check created.startsWith("ocdev-smoke-")
+      check deletes == 1
+      check readJson(f.state) == before
+
+  test "live smoke keeps replacements and never deletes after failed creation":
+    for scenario in ["collision", "replacement"]:
+      let clean = readJson(f.state)
+      let offset = f.calls().len
+      check f.liveScript("recipe_smoke.sh", scenario).code != 0
+      let data = readJson(f.state)
+      check data.len == 2
+      for key, item in data:
+        if key != "ocdev-base": check item["config"]["volatile.uuid"].getStr == "another-owner"
+      for call in f.calls()[offset .. ^1]:
+        check call[0].getStr notin ["stop", "delete"]
+      writeJson(f.state, clean)
+
+  test "live task failure cleans only the confirmed clone and a busy port never moves":
+    let before = readJson(f.state)
+    check f.liveScript("integration.sh", "occupied").code != 0
+    check readJson(f.state) == before
+    check f.liveScript("recipe_smoke.sh", "task-failed").code != 0
+    check readJson(f.state) == before
+    var deletes = 0
+    for call in f.calls():
+      if call[0].getStr == "delete": inc deletes
+      if call[0].getStr == "config": check call[3].getStr != "ocdev-base"
+    check deletes == 2
+
+  test "live cleanup reports failure without forcing deletion":
+    let result = f.liveScript("recipe_smoke.sh", "delete-failed")
+    check result.code != 0
+    check "Cleanup refused or failed" in result.error
+    check readJson(f.state).len == 2
+    for call in f.calls():
+      if call[0].getStr == "delete": check call.len == 2
 
   test "full recipe CLI JSON and legacy routes":
     discard f.cli(@["recipe", "validate", f.recipe])
@@ -118,6 +305,35 @@ suite "Compiled CLI recipes":
     s.env.del("FAIL_COPY")
     discard f.create()
 
+  test "a stopped instance reserves a service port without a host listener":
+    # Discover an unused block first, then occupy just one of its service ports.
+    let candidate = f.cli(@["create", "probe", "--from", "base"])["ssh_port"].getInt
+    discard f.cli(@["delete", "probe"])
+    require readFile(s.home / ".ocdev/ports") == ""
+    var state = readJson(f.state)
+    let blocked = candidate + 109
+    let stopped = %*{"name": "other", "status": "Stopped",
+      "expanded_devices": {"web": {"type": "proxy", "listen": "tcp:127.0.0.1:" & $blocked}}}
+    state["other"] = stopped
+    writeJson(f.state, state)
+    let port = f.cli(@["create", "demo", "--from", "base"])["ssh_port"].getInt
+    check port != candidate
+    check blocked != port
+    check blocked notin port + 100 .. port + 109
+    check readFile(s.home / ".ocdev/ports") == "demo:" & $port & "\n"
+    check readJson(f.state)["other"] == stopped
+
+  test "duplicate reservation leaves the record intact and releases the file lock":
+    let dir = s.home / ".ocdev"
+    createDir(dir)
+    let records = "owner:2400\ndemo:2410\n"
+    writeFile(dir / "ports", records)
+    discard f.cli(@["create", "demo", "--from", "base"], ok = false)
+    check readFile(dir / "ports") == records
+    let fd = acquireLock(dir / ".lock")
+    releaseLock(fd)
+    for call in f.calls(): check call[0].getStr != "copy"
+
   test "concurrent plain clones have unique reserved blocks":
     var children: seq[Child]
     for name in ["one", "two"]:
@@ -134,8 +350,14 @@ suite "Compiled CLI recipes":
     # Count allocation records, not the delimiter's trailing empty element.
     if allocations.endsWith("\n"): allocationLines.setLen(allocationLines.len - 1)
     check allocationLines.len == 2
+    var occupied: seq[int]
     for row in rows:
-      check row["ssh_port"].getInt != 2200
+      let ssh = row["ssh_port"].getInt
+      check ssh != 2200
+      check row["name"].getStr & ":" & $ssh in allocationLines
+      for port in @[ssh] & toSeq(ssh + 100 .. ssh + 109):
+        check port notin occupied
+        occupied.add(port)
 
   test "legacy hook failure is nonzero and keeps container":
     let script = s.home / "script with spaces.sh"
@@ -308,6 +530,124 @@ suite "Compiled CLI recipes":
         check not path.extractFilename.startsWith(".recipe-")
     check dirExists(pointer)
 
+  test "fresh creation mounts only present sources of the correct kind after provisioning":
+    let home = s.home / "host with spaces"
+    s.env["HOME"] = home
+    populateHome(home)
+    let ssh = f.cli(@["create", "full", "--fresh"])["ssh_port"].getInt
+    var expected = expectedProxies(ssh)
+    var changes: seq[string]
+    for name in expected.keys: changes.add("add " & name)
+    changes.add("provision")
+    for (name, path) in MountCases:
+      expected[name] = expectedDisk(home, path)
+      changes.add("add " & name)
+    check readJson(f.state)["ocdev-full"]["expanded_devices"] == expected
+    check deviceChanges(f.calls(), "ocdev-full") == changes
+
+    let sparse = s.home / "sparse"
+    createDir(sparse / ".config")
+    createDir(sparse / ".gitconfig") # must be a regular file
+    writeFile(sparse / ".ssh", "") # must be a directory
+    s.env["HOME"] = sparse
+    let other = f.cli(@["create", "sparse", "--fresh"])["ssh_port"].getInt
+    expected = expectedProxies(other)
+    expected["host-config"] = expectedDisk(sparse, ".config")
+    check readJson(f.state)["ocdev-sparse"]["expanded_devices"] == expected
+
+  test "clones replace inherited proxies on the destination and preserve disks":
+    var state = readJson(f.state)
+    let inherited = state["ocdev-base"]["expanded_devices"]
+    inherited["svc-proxy-2"] = expectedProxies(2200)["svc-proxy-2"]
+    inherited["dyn-8080"] = %*{"type": "proxy", "listen": "tcp:0.0.0.0:8080", "connect": "tcp:127.0.0.1:80"}
+    inherited["custom"] = %*{"type": "proxy", "listen": "tcp:127.0.0.1:9900"}
+    inherited["data"] = %*{"type": "disk", "path": "/srv/data"}
+    for name in ["normal", "fallback"]:
+      if name == "fallback":
+        inherited.delete("custom")
+        writeFile(s.home / "no-device-types", "")
+      writeJson(f.state, state)
+      let before = f.calls().len
+      let ssh = f.cli(@["create", name, "--from", "base/ready"])["ssh_port"].getInt
+      let current = readJson(f.state)
+      check current["ocdev-base"] == state["ocdev-base"]
+      var expected = expectedProxies(ssh)
+      expected["data"] = inherited["data"]
+      check current["ocdev-" & name]["expanded_devices"] == expected
+      let changes = deviceChanges(f.calls()[before .. ^1], "ocdev-" & name)
+      var changesExpected: seq[string]
+      for key in inherited.keys:
+        if key != "data": changesExpected.add("remove " & key)
+      for key in expected.keys:
+        if key != "data": changesExpected.add("add " & key)
+      check changes == changesExpected
+
+  test "import replaces old host mounts and retries proxy setup with the reserved block":
+    let archive = s.home / "old archive"
+    var old = expectedProxies(2200)
+    for (name, path) in MountCases: old[name] = expectedDisk("/old/home", path)
+    old["data"] = %*{"type": "disk", "path": "/other"}
+    writeJson(archive, old)
+    createDir(s.home / ".ssh")
+    writeFile(s.home / "fail-first-proxy", "")
+    let ssh = f.cli(@["import", "moved", "--file", archive])["ssh_port"].getInt
+    check ssh != 2200
+    var expected = expectedProxies(ssh)
+    expected["host-ssh"] = expectedDisk(s.home, ".ssh")
+    expected["data"] = old["data"]
+    check readJson(f.state)["ocdev-moved"]["expanded_devices"] == expected
+    var changes: seq[string]
+    for name in expectedProxies(2200).keys: changes.add("remove " & name)
+    changes.add("add ssh-proxy") # first attempt fails
+    for name in expectedProxies(ssh).keys: changes.add("add " & name)
+    for (name, _) in MountCases: changes.add("remove " & name)
+    changes.add("add host-ssh")
+    check deviceChanges(f.calls(), "ocdev-moved") == changes
+
+  test "successful and failed exports restore standard devices and leave unrelated ones alone":
+    populateHome(s.home)
+    let ssh = f.cli(@["create", "demo", "--fresh"])["ssh_port"].getInt
+    var original = readJson(f.state)
+    let unrelated = %*{"data": {"type": "disk", "path": "/data"},
+      "dyn-8020": {"type": "proxy", "listen": "tcp:0.0.0.0:8020", "connect": "tcp:127.0.0.1:80"}}
+    for key, device in unrelated: original["ocdev-demo"]["expanded_devices"][key] = device
+    writeJson(f.state, original)
+    var expected: seq[string]
+    for (name, _) in MountCases: expected.add("remove " & name)
+    for name in expectedProxies(ssh).keys: expected.add("remove " & name)
+    expected.add("export")
+    for name in expectedProxies(ssh).keys: expected.add("add " & name)
+    for (name, _) in MountCases: expected.add("add " & name)
+    for failExport in [false, true]:
+      if failExport: writeFile(s.home / "fail-export", "")
+      let before = f.calls().len
+      let archive = s.home / ("export-" & $failExport)
+      discard f.cli(@["export", "demo", "--output", archive], ok = not failExport)
+      check fileExists(archive) == not failExport
+      check readJson(s.home / "export-devices.json") == unrelated
+      check readJson(f.state) == original
+      check deviceChanges(f.calls()[before .. ^1], "ocdev-demo") == expected
+
+  test "only snapshot clones query snapshots and each copy uses the selected source":
+    createDir(s.home / ".ocdev")
+    writeJson(s.home / ".ocdev/config.json", %*{"default_base_source": "missing/other"})
+    let initial = readJson(f.state)["ocdev-base"]
+    for (name, source) in [("live", "base"), ("point", "base/ready")]:
+      let before = f.calls().len
+      discard f.cli(@["create", name, "--fresh=false", "--from", source])
+      var copies, queries: seq[JsonNode]
+      for call in f.calls()[before .. ^1]:
+        case call[0].getStr
+        of "copy": copies.add(call)
+        of "snapshot": queries.add(call)
+        else: discard
+      check copies == @[%*["copy", "ocdev-" & source, "ocdev-" & name]]
+      if name == "live":
+        check queries.len == 0
+      else:
+        check queries == @[%*["snapshot", "list", "ocdev-base", "--format=csv"]]
+      check readJson(f.state)["ocdev-base"] == initial
+
   test "explicit recipe source ignores global defaults and rejects fresh override":
     createDir(s.home / ".ocdev")
     writeJson(s.home / ".ocdev/config.json", %*{"base_image": "images:synthetic", "default_base_source": "missing/other"})
@@ -320,6 +660,87 @@ suite "Compiled CLI recipes":
     check found
     discard f.cli(@["create", "other", "--recipe", f.recipe, "--fresh"], ok = false)
     check not readJson(f.state).hasKey("ocdev-other")
+
+  test "ports and doctor share a single listing per command without changing allocations":
+    createDir(s.home / ".ocdev")
+    writeFile(s.home / ".ocdev/ports", "work:2500\ngone:2200\nbase:2210\n")
+    var state = readJson(f.state)
+    state["ocdev-work"] = %*{"name": "ocdev-work", "status": "Stopped"}
+    state["other"] = %*{"name": "other", "status": "Running"}
+    writeJson(f.state, state)
+    check f.statusCommand(@["ports"]) == PortsHeader &
+      "work                 2500     2600-2609       STOPPED\n" &
+      "gone                 2200     2300-2309       DELETED\n" &
+      "base                 2210     2310-2319       RUNNING\n"
+    check parseJson(f.statusCommand(@["ports", "--json"])) == %*[
+      {"name": "work", "ssh_port": 2500, "service_start": 2600, "service_end": 2609, "status": "Stopped"},
+      {"name": "gone", "ssh_port": 2200, "service_start": 2300, "service_end": 2309, "status": "Missing"},
+      {"name": "base", "ssh_port": 2210, "service_start": 2310, "service_end": 2319, "status": "Running"}]
+    for args in [@["doctor"], @["doctor", "--json"]]:
+      let report = parseJson(f.statusCommand(args))
+      check not report["ok"].getBool
+      check report["checks"][1] == %*{"id": "incus.connection", "ok": true, "instance_count": 3}
+      check report["checks"][2] == %*{"id": "ports.allocations", "ok": false, "missing_instances": ["gone"]}
+
+  test "empty allocations skip human queries and JSON reads do not create state":
+    let dir = s.home / ".ocdev"
+    for present in [false, true]:
+      if present:
+        createDir(dir)
+        writeFile(dir / "ports", "")
+        if fileExists(dir / ".lock"): removeFile(dir / ".lock")
+      check parseJson(f.statusCommand(@["ports", "--json"])) == newJArray()
+      let report = parseJson(f.statusCommand(@["doctor", "--json"]))
+      check report["ok"].getBool
+      check report["checks"][2]["missing_instances"] == newJArray()
+      check dirExists(dir) == present
+      check not pathExists(dir / ".lock")
+      check f.statusCommand(@["ports"], listings = 0) == PortsHeader
+
+  test "malformed ports are skipped by the table and rejected by strict readers":
+    let dir = s.home / ".ocdev"
+    createDir(dir)
+    writeFile(dir / "ports", "bad:not-a-number\n")
+    check f.statusCommand(@["ports"], listings = 0) == PortsHeader
+    writeFile(dir / "ports", "bad:not-a-number\nbase:2200\n")
+    check f.statusCommand(@["ports"]) == PortsHeader & "base                 2200     2300-2309       RUNNING\n"
+    discard f.statusCommand(@["ports", "--json"], errorCode = "ports.invalid_state")
+    f.checkFailedDoctor()
+
+  test "query failures and invalid metadata are sanitized and never retried per row":
+    createDir(s.home / ".ocdev")
+    writeFile(s.home / ".ocdev/ports", "base:2200\nother:2210\n")
+    for (mode, code) in [("failed", "incus.query_failed"), ("invalid", "incus.invalid_metadata")]:
+      s.env["BAD_METADATA"] = mode
+      check f.statusCommand(@["ports"]) == PortsHeader &
+        "base                 2200     2300-2309       DELETED\n" &
+        "other                2210     2310-2319       DELETED\n"
+      discard f.statusCommand(@["ports", "--json"], errorCode = code)
+      f.checkFailedDoctor()
+
+  test "human ports releases its lock before querying and refreshes the next listing":
+    let dir = s.home / ".ocdev"
+    createDir(dir)
+    writeFile(dir / "ports", "base:2200\n")
+    writeFile(s.home / "pause-list", "")
+    let before = f.calls().len
+    let child = s.start(binary, @["ports"])
+    try:
+      require waitForPath(s.home / "list-waiting")
+      let fd = acquireLock(dir / ".lock")
+      releaseLock(fd)
+    finally:
+      writeFile(s.home / "list-release", "")
+    let completed = child.finish()
+    check completed.code == 0
+    check completed.output.endsWith("RUNNING\n")
+    check f.calls()[before .. ^1] == @[%*["list", "--format=json"]]
+    check readFile(dir / "ports") == "base:2200\n"
+    removeFile(s.home / "pause-list")
+    var state = readJson(f.state)
+    state["ocdev-base"]["status"] = %"Stopped"
+    writeJson(f.state, state)
+    check f.statusCommand(@["ports"]).endsWith("STOPPED\n")
 
   test "empty JSON reads do not initialize":
     check f.cli(@["recipe", "list"]) == newJArray()

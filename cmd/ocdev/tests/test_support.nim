@@ -38,7 +38,9 @@ proc newSandbox*(prefix: string; fakeBinary = ""): Sandbox =
   for key in ["BAD_LIST", "BAD_SERVICES", "BAD_METADATA", "DRIVER",
               "MISSING_SNAPSHOT", "EXEC_SEEDS", "FAIL_COPY", "FAIL_HOOK",
               "FAIL_FINAL_INFO", "FAIL_START", "WAIT_COPY", "WAIT_ABSENCE",
-              "SWITCH_REBIND_OWNER", "FAKE_STATE", "FAKE_TRACE", "FAKE_ROOT"]:
+              "SWITCH_REBIND_OWNER", "FAKE_STATE", "FAKE_TRACE", "FAKE_ROOT",
+              "FAKE_LIVE", "OCDEV_LIVE_TESTS", "OCDEV_TEST_TARGET", "OCDEV_TEST_INCUS_CONF",
+              "OCDEV_TEST_BINARY", "OCDEV_TEST_RECIPE", "OCDEV_TEST_TASK", "OCDEV_TEST_SERVICES"]:
     result.env.del(key)
   result.env["HOME"] = result.home
   result.env["PATH"] = result.home & ":" & getEnv("PATH")

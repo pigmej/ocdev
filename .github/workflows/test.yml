@@ -16,17 +16,12 @@ jobs:
           fetch-depth: 0
       - uses: jiro4989/setup-nim-action@v2
         with:
-          nim-version: "2.2.x"
+          nim-version: "2.4.x"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Install dependencies
-        run: make dev-setup
-      - name: Build and run isolated tests
-        run: make test
-      - name: Validate public examples
         run: |
-          for recipe in examples/recipes/*.yaml; do
-            bin/ocdev recipe validate "$recipe" --json
-          done
-          for project in examples/projects/*/project.yaml; do
-            bin/ocdev project validate "$project" --json
-          done
+          nim --version
+          atlas --version
+          make dev-setup
+      - name: Check offline tests, versions and examples
+        run: make check

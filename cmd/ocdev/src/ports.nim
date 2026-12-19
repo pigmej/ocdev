@@ -15,23 +15,7 @@ proc withLock*[T](exclusive: bool, body: proc(): T): T =
   ## Execute body with file lock held
   ## Creates lock file if needed, ensures cleanup
   createDir(OcdevDir)
-  let fd = open(LockFile.cstring, O_CREAT or O_RDWR, 0o644)
-  if fd < 0:
-    raise newException(IOError, "Cannot open lock file: " & LockFile)
-  defer: discard close(fd)
-  
-  let lockType = if exclusive: LOCK_EX else: LOCK_SH
-  if flock(fd.cint, lockType) != 0:
-    raise newException(IOError, "Cannot acquire lock")
-  defer: discard flock(fd.cint, LOCK_UN)
-  
-  result = body()
-
-proc withLockVoid*(exclusive: bool, body: proc()) =
-  ## Execute body with file lock held (no return value variant)
-  ## Creates lock file if needed, ensures cleanup
-  createDir(OcdevDir)
-  let fd = open(LockFile.cstring, O_CREAT or O_RDWR, 0o644)
+  let fd = open(LockFile.cstring, O_CREAT or O_RDWR or O_CLOEXEC, 0o644)
   if fd < 0:
     raise newException(IOError, "Cannot open lock file: " & LockFile)
   defer: discard close(fd)
@@ -42,19 +26,6 @@ proc withLockVoid*(exclusive: bool, body: proc()) =
   defer: discard flock(fd.cint, LOCK_UN)
   
   body()
-
-proc readAllocatedPorts*(): seq[int] =
-  ## Read all allocated ports from ports file
-  result = @[]
-  if not fileExists(PortsFile):
-    return
-  for line in lines(PortsFile):
-    let parts = line.strip().split(':')
-    if parts.len >= 2:
-      try:
-        result.add(parseInt(parts[1]))
-      except ValueError:
-        discard  # Skip malformed lines
 
 proc getServicePortBase*(sshPort: int): int =
   ## Calculate service port base from SSH port
@@ -86,54 +57,6 @@ proc isPortBlockAvailable*(sshPort: int, allocatedSshPorts: seq[int]): bool =
     if rangesOverlap(serviceStart, serviceEnd, allocatedServiceStart, allocatedServiceEnd):
       return false
   result = true
-
-proc isHostPortAvailable*(port: int): bool =
-  ## Check whether a TCP port can be bound on all IPv4 interfaces. This catches
-  ## listeners not managed by ocdev, which are absent from the allocation file.
-  if port < 1 or port > 65535:
-    return false
-
-  var socket: Socket
-  try:
-    socket = newSocket(Domain.AF_INET, SockType.SOCK_STREAM, Protocol.IPPROTO_TCP)
-    socket.setSockOpt(OptReuseAddr, false)
-    socket.bindAddr(Port(port), "0.0.0.0")
-    result = true
-  except OSError:
-    result = false
-  finally:
-    if socket != nil:
-      socket.close()
-
-proc isHostPortBlockAvailable*(sshPort: int): bool =
-  ## Check the SSH port and all derived service ports against live host sockets.
-  if not isHostPortAvailable(sshPort):
-    return false
-  let serviceStart = getServicePortBase(sshPort)
-  for port in serviceStart ..< serviceStart + ServicePortsCount:
-    if not isHostPortAvailable(port):
-      return false
-  result = true
-
-proc allocatePort*(): int =
-  ## Find next available SSH port (called within lock context).
-  ## Ports increment by PORTS_PER_VM (10) starting at SSH_PORT_START (2200),
-  ## while avoiding both existing SSH ports and existing service port ranges.
-  let allocated = readAllocatedPorts()
-  var port = SshPortStart
-  while not isPortBlockAvailable(port, allocated) or not isHostPortBlockAvailable(port):
-    port += PortsPerVm
-    if port > 65535 or getServicePortBase(port) + ServicePortsCount - 1 > 65535:
-      raise newException(ValueError, "No available ports (all from " & 
-                         $SshPortStart & " are allocated)")
-  result = port
-
-proc savePortAllocation*(name: string, port: int) =
-  ## Append port allocation to ports file (called within lock context)
-  createDir(OcdevDir)
-  let f = open(PortsFile, fmAppend)
-  defer: f.close()
-  f.writeLine(name & ":" & $port)
 
 proc writeAllocations(content: string) =
   ## Caller holds the global lock; rename avoids readers observing partial state.
@@ -168,10 +91,14 @@ proc reservePort*(name: string, blocked: seq[int] = @[]): int =
   ## Selection and persistence are one transaction across CLI processes.
   withLock(exclusive = true) do -> int:
     var content = if fileExists(PortsFile): readFile(PortsFile) else: ""
+    var allocated: seq[int]
     for line in content.splitLines():
       if line.startsWith(name & ":"):
         raise newException(ValueError, "Name already has a port allocation; inspect it before retrying")
-    let allocated = readAllocatedPorts()
+      let parts = line.strip().split(':')
+      if parts.len >= 2:
+        try: allocated.add(parseInt(parts[1]))
+        except ValueError: discard
     var candidate = SshPortStart
     while candidate <= 65535 and getServicePortBase(candidate) + ServicePortsCount - 1 <= 65535:
       var available = isPortBlockAvailable(candidate, allocated)
@@ -193,7 +120,7 @@ proc reservePort*(name: string, blocked: seq[int] = @[]): int =
 
 proc removePort*(name: string) =
   ## Remove port allocation for container (with exclusive lock)
-  withLockVoid(exclusive = true) do ():
+  withLock[void](exclusive = true) do ():
     if not fileExists(PortsFile):
       return
     var newLines: seq[string] = @[]

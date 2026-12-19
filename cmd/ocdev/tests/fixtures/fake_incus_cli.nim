@@ -19,6 +19,8 @@ proc main() =
   # Pause before taking the backend lock so other CLI processes can query state.
   if a[0] == "copy" and getEnv("WAIT_COPY") == "1":
     barrier("copy-waiting", "copy-release")
+  if a == @["list", "--format=json"] and fileExists(root / "pause-list"):
+    barrier("list-waiting", "list-release")
   if a[0] == "list" and getEnv("WAIT_ABSENCE") == "1" and fileExists(root / "cleanup-deleted"):
     barrier("cleanup-waiting", "cleanup-release")
   let fd = posix.open((root / "backend.lock").cstring, O_WRONLY or O_CREAT, Mode(0o600))
@@ -30,8 +32,18 @@ proc main() =
   log.writeLine($(%a))
   log.close()
   template save() = writeFile(root / "backend.json", $state)
+  let live = getEnv("FAKE_LIVE")
   case a[0]
+  of "remote":
+    doAssert a[1] == "get-default"
+    echo "fixture"
+  of "project":
+    doAssert a[1] == "get-current"
+    echo "ocdev-test-cli"
   of "list":
+    if getEnv("BAD_METADATA") == "invalid":
+      echo %*[{"name": "private-sentinel", "status": 7}]
+      return
     if getEnv("BAD_METADATA").len > 0:
       echo "private-sentinel"
       quit(1)
@@ -58,11 +70,27 @@ proc main() =
     doAssert a[1] == "list"
     echo "ready,fixture"
   of "query":
-    if "/snapshots/" in a[1]:
-      echo %*{"name": "ready", "config": {"volatile.uuid": "base-uuid"}}
+    if a[1] == "/1.0/projects/ocdev-test-cli":
+      echo %*{"name": "ocdev-test-cli", "config": {"features.profiles": "true",
+        "user.ocdev-test": (if live == "unmarked": "false" else: "true")}}
+    elif "/snapshots/" in a[1]:
+      var disks = newJObject()
+      if live == "host-disk": disks["host-data"] = %*{"type": "disk", "path": "/data", "source": "/host"}
+      echo %*{"name": "ready", "config": {"volatile.uuid": "base-uuid"}, "expanded_devices": disks}
     elif "/storage-pools/" in a[1]: echo %*{"driver": "btrfs"}
     else: echo %*{"expanded_devices": {"root": {"pool": "fixture"}}}
+  of "launch":
+    doAssert a[3 .. ^1] == @["--profile", "default", "--profile", "ocdev"]
+    if state.hasKey(a[2]): quit(1)
+    state[a[2]] = %*{"name": a[2], "status": "Running",
+      "config": {"volatile.uuid": a[2] & "-uuid"}, "expanded_devices": {}}
+    save()
   of "copy":
+    if live == "collision":
+      state[a[2]] = %*{"name": a[2], "status": "Running",
+        "config": {"volatile.uuid": "another-owner"}, "expanded_devices": {}}
+      save()
+      quit(1)
     if getEnv("FAIL_COPY").len > 0:
       echo "private-sentinel"
       quit(1)
@@ -81,6 +109,7 @@ proc main() =
     state[a[1]]["status"] = %(if a[0] == "start": "Running" else: "Stopped")
     save()
   of "delete":
+    if live == "delete-failed": quit(1)
     state.delete(a[^1]) # Supports both delete NAME and delete --force NAME.
     save()
     if getEnv("WAIT_ABSENCE") == "1": writeFile(root / "cleanup-deleted", "ready")
@@ -92,12 +121,17 @@ proc main() =
     of "list":
       for name, _ in devices: echo name
     of "get":
+      if a[5] == "type" and fileExists(root / "no-device-types"): quit(1)
       if devices.hasKey(a[4]) and devices[a[4]].hasKey(a[5]): echo devices[a[4]][a[5]].getStr
       else: echo ""
     of "remove":
       devices.delete(a[4])
       save()
     of "add":
+      if fileExists(root / "fail-first-proxy") and a[4] == "ssh-proxy":
+        removeFile(root / "fail-first-proxy")
+        quit(1)
+      if live == "occupied" and a[4].startsWith("dyn-"): quit(1)
       let device = %*{"type": a[5]}
       for arg in a[6 .. ^1]:
         let pair = arg.split('=', 1)
@@ -107,6 +141,10 @@ proc main() =
     else: quit(99)
   of "exec":
     discard stdin.readAll()
+    if live == "replacement":
+      state[a[1]]["config"]["volatile.uuid"] = %"another-owner"
+      save()
+      quit(1)
     if "FAIL" in a or (getEnv("FAIL_HOOK").len > 0 and "su" in a):
       echo "private-sentinel"
       quit(7)
@@ -114,10 +152,15 @@ proc main() =
       echo %*[{"name": "api", "status": "Running", "command": "private-sentinel"}]
     else: echo "task-output"
   of "file": doAssert a[1] == "push"
-  of "export": writeFile(a[2], "dummy archive")
+  of "export":
+    let devices = state[a[1]]["expanded_devices"]
+    writeFile(root / "export-devices.json", $devices)
+    if fileExists(root / "fail-export"): quit(7)
+    writeFile(a[2], $devices)
   of "import":
+    let devices = parseFile(a[1])
     state[a[2]] = %*{"name": a[2], "status": "Stopped",
-      "config": {"volatile.uuid": a[2] & "-uuid"}, "expanded_devices": {}}
+      "config": {"volatile.uuid": a[2] & "-uuid"}, "expanded_devices": devices}
     save()
   of "profile": doAssert a[1] == "show"
   else:
