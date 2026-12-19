@@ -897,7 +897,7 @@ proc cmdPorts*(): int =
   echo "NAME".alignLeft(20) & " " & "SSH".alignLeft(8) & " " & "SERVICES".alignLeft(15) & " STATUS"
   
   # Use shared lock for consistent read
-  withLockVoid(exclusive = false) do ():
+  withLock[void](exclusive = false) do ():
     if not fileExists(PortsFile):
       return
     

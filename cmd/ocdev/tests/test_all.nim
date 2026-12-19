@@ -68,14 +68,35 @@ suite "Port calculation":
     check isPortBlockAvailable(2390, allocated) == false
     check isPortBlockAvailable(2400, allocated) == true
 
-  test "host listeners are unavailable for allocation":
-    var listener = newSocket(Domain.AF_INET, SockType.SOCK_STREAM, Protocol.IPPROTO_TCP)
-    defer: listener.close()
-    listener.setSockOpt(OptReuseAddr, false)
-    listener.bindAddr(Port(0), "127.0.0.1")
-    listener.listen()
-    let (_, boundPort) = listener.getLocalAddr()
-    check isHostPortAvailable(int(boundPort)) == false
+  test "reservePort skips a listener anywhere in the first usable block":
+    let home = createTempDir("ocdev-reservation-", "")
+    let previous = getEnv("HOME")
+    let hadHome = existsEnv("HOME")
+    putEnv("HOME", home)
+    defer:
+      if hadHome: putEnv("HOME", previous)
+      else: delEnv("HOME")
+      removeDir(home)
+    require OcdevDir == home / ".ocdev"
+    # Ask the production allocator for a usable block even on a busy host.
+    let candidate = reservePort("probe")
+    removePort("probe")
+    for port in [candidate, getServicePortBase(candidate) + ServicePortsCount - 1]:
+      let listener = newSocket()
+      defer: listener.close()
+      listener.bindAddr(Port(port), "127.0.0.1")
+      listener.listen()
+      let reserved = reservePort("test")
+      check reserved != candidate
+      check isPortBlockAvailable(reserved, @[])
+      check reserved != port
+      check port notin getServicePortBase(reserved) ..< getServicePortBase(reserved) + ServicePortsCount
+      let record = "test:" & $reserved & "\n"
+      check readFile(PortsFile) == record
+      expect ValueError: discard reservePort("test")
+      check readFile(PortsFile) == record
+      removePort("test")
+      check readFile(PortsFile) == ""
 
 suite "Constants":
   test "exit codes have correct values":

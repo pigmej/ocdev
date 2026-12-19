@@ -1,5 +1,5 @@
 ## Black-box CLI tests; only the compiled fixture is on PATH.
-import std/[os, json, strutils, unittest, posix]
+import std/[os, json, strutils, unittest, posix, sequtils]
 import test_support
 
 disableParamFiltering()
@@ -242,6 +242,35 @@ suite "Compiled CLI recipes":
     s.env.del("FAIL_COPY")
     discard f.create()
 
+  test "a stopped instance reserves a service port without a host listener":
+    # Discover an unused block first, then occupy just one of its service ports.
+    let candidate = f.cli(@["create", "probe", "--from", "base"])["ssh_port"].getInt
+    discard f.cli(@["delete", "probe"])
+    require readFile(s.home / ".ocdev/ports") == ""
+    var state = readJson(f.state)
+    let blocked = candidate + 109
+    let stopped = %*{"name": "other", "status": "Stopped",
+      "expanded_devices": {"web": {"type": "proxy", "listen": "tcp:127.0.0.1:" & $blocked}}}
+    state["other"] = stopped
+    writeJson(f.state, state)
+    let port = f.cli(@["create", "demo", "--from", "base"])["ssh_port"].getInt
+    check port != candidate
+    check blocked != port
+    check blocked notin port + 100 .. port + 109
+    check readFile(s.home / ".ocdev/ports") == "demo:" & $port & "\n"
+    check readJson(f.state)["other"] == stopped
+
+  test "duplicate reservation leaves the record intact and releases the file lock":
+    let dir = s.home / ".ocdev"
+    createDir(dir)
+    let records = "owner:2400\ndemo:2410\n"
+    writeFile(dir / "ports", records)
+    discard f.cli(@["create", "demo", "--from", "base"], ok = false)
+    check readFile(dir / "ports") == records
+    let fd = acquireLock(dir / ".lock")
+    releaseLock(fd)
+    for call in f.calls(): check call[0].getStr != "copy"
+
   test "concurrent plain clones have unique reserved blocks":
     var children: seq[Child]
     for name in ["one", "two"]:
@@ -258,8 +287,14 @@ suite "Compiled CLI recipes":
     # Count allocation records, not the delimiter's trailing empty element.
     if allocations.endsWith("\n"): allocationLines.setLen(allocationLines.len - 1)
     check allocationLines.len == 2
+    var occupied: seq[int]
     for row in rows:
-      check row["ssh_port"].getInt != 2200
+      let ssh = row["ssh_port"].getInt
+      check ssh != 2200
+      check row["name"].getStr & ":" & $ssh in allocationLines
+      for port in @[ssh] & toSeq(ssh + 100 .. ssh + 109):
+        check port notin occupied
+        occupied.add(port)
 
   test "legacy hook failure is nonzero and keeps container":
     let script = s.home / "script with spaces.sh"
