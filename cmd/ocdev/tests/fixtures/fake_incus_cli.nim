@@ -10,6 +10,10 @@ proc main() =
   let root = getEnv("FAKE_ROOT")
   doAssert root.len > 0
   let a = commandLineParams()
+  if getAppFilename().extractFilename == "nc":
+    writeFile(root / "ssh-probe", $(%a))
+    echo "SSH-2.0-test"
+    return
   proc barrier(marker, release: string) =
     writeFile(root / marker, "ready")
     for attempt in 0 ..< 2000:
@@ -36,7 +40,7 @@ proc main() =
   case a[0]
   of "remote":
     doAssert a[1] == "get-default"
-    echo "fixture"
+    echo (if live == "target-changed" and state.len > 0: "other" else: "fixture")
   of "project":
     doAssert a[1] == "get-current"
     echo "ocdev-test-cli"
@@ -63,6 +67,8 @@ proc main() =
     else:
       var rows = newJArray()
       for _, item in state: rows.add(item)
+      if live == "inspect-mismatch" and "--all-projects" in a and rows.len == 1:
+        rows[0]["config"]["volatile.uuid"] = %"wrong-inventory-uuid"
       echo rows
   of "info":
     if not state.hasKey(a[1]): quit(1)
@@ -76,6 +82,15 @@ proc main() =
     if a[1] == "/1.0/projects/ocdev-test-cli":
       echo %*{"name": "ocdev-test-cli", "config": {"features.profiles": "true",
         "user.ocdev-test": (if live == "unmarked": "false" else: "true")}}
+    elif a[1].startsWith("/1.0/profiles/"):
+      if live == "missing-profile": quit(1)
+      let profile = a[1].split('/')[^1]
+      var devices = newJObject()
+      if profile == "default":
+        devices["root"] = %*{"type": "disk", "path": "/", "pool": "test"}
+      if live == "host-disk" and profile == "ocdev":
+        devices["data"] = %*{"type": "disk", "path": "/data", "source": "/host"}
+      echo %*{"name": profile, "config": {}, "devices": devices}
     elif "/snapshots/" in a[1]:
       var disks = newJObject()
       if live == "host-disk": disks["host-data"] = %*{"type": "disk", "path": "/data", "source": "/host"}
@@ -84,9 +99,16 @@ proc main() =
     else: echo %*{"expanded_devices": {"root": {"pool": "fixture"}}}
   of "launch":
     doAssert a[3 .. ^1] == @["--profile", "default", "--profile", "ocdev"]
+    if live == "launch-failed": quit(1)
+    if live == "collision":
+      state[a[2]] = %*{"name": a[2], "status": "Running",
+        "config": {"volatile.uuid": "another-owner"}, "expanded_devices": {}}
+      save()
+      quit(1)
     if state.hasKey(a[2]): quit(1)
-    state[a[2]] = %*{"name": a[2], "status": "Running",
+    state[a[2]] = %*{"name": a[2], "status": "Running", "project": "ocdev-test-cli",
       "config": {"volatile.uuid": a[2] & "-uuid"}, "expanded_devices": {}}
+    if live == "missing-uuid": state[a[2]]["config"].delete("volatile.uuid")
     save()
   of "copy":
     if live == "collision":
@@ -144,6 +166,10 @@ proc main() =
     else: quit(99)
   of "exec":
     discard stdin.readAll()
+    if live == "wrong-os" and "sh" in a: quit(1)
+    if live == "before-cleanup" and "compose" in a:
+      state[a[1]]["config"]["volatile.uuid"] = %"another-owner"
+      save()
     if live == "replacement":
       state[a[1]]["config"]["volatile.uuid"] = %"another-owner"
       save()

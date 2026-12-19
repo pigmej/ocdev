@@ -137,13 +137,13 @@ new snapshot, run `incus snapshot create ocdev-base ready`.
 ### User defaults
 
 The file `~/.ocdev/config.json` accepts two optional strings. To change the
-image for fresh environments, first run `incus image info images:ubuntu/26.04`.
+image for fresh environments, first run `incus image info images:ubuntu/24.04`.
 If that alias is available, set `base_image` as shown below. Keep any other
 values in your configuration.
 
 ```json
 {
-  "base_image": "images:ubuntu/26.04"
+  "base_image": "images:ubuntu/24.04"
 }
 ```
 
@@ -155,7 +155,8 @@ To clone an existing snapshot by default, add a second field such as
 2. `--fresh` selects `base_image`. Combining it with a source flag is an error.
    `--fresh=false` leaves the normal selection rules in effect.
 3. Otherwise a nonempty `default_base_source` selects a clone. An empty or
-   omitted value selects the image. The built-in image is `images:ubuntu/25.10`.
+   omitted value selects the image. The built-in image is `images:ubuntu/26.04`
+   (Ubuntu 26.04 LTS). This default leaves existing environments unchanged.
 
 Make sure that the image exists on your remote and supports Ubuntu-style
 setup. If ocdev cannot read the configuration or finds an invalid value,

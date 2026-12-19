@@ -7,7 +7,7 @@ disableParamFiltering()
 doAssert paramCount() == 2, "Usage: test_create_config <ocdev binary> <fake Incus binary>"
 let binary = absolutePath(paramStr(1))
 let fakeBinary = absolutePath(paramStr(2))
-let settings = %*{"base_image": "images:ubuntu/26.04", "default_base_source": "my-base/stable"}
+let settings = %*{"base_image": "images:ubuntu/24.04", "default_base_source": "my-base/stable"}
 
 type Fixture = ref object
   sandbox: Sandbox
@@ -97,7 +97,7 @@ suite "Create config with compiled fake Incus":
     for jsonMode in [false, true]:
       for flag in ["--fresh", "--fresh=true"]:
         f.configure(settings)
-        checkLaunch(f.invoke(jsonMode, @[flag]), "images:ubuntu/26.04")
+        checkLaunch(f.invoke(jsonMode, @[flag]), "images:ubuntu/24.04")
 
   test "explicit fresh false retains global and explicit clone precedence":
     for jsonMode in [false, true]:
@@ -107,11 +107,12 @@ suite "Create config with compiled fake Incus":
         check withoutList(f.invoke(jsonMode, @["--fresh=false", flag, "explicit-base/point"])) ==
           @[@["info", "ocdev-explicit-base"]]
 
-  test "missing and empty config defaults select the original image":
+  test "missing and empty config default to Ubuntu 26.04 with or without fresh":
     for jsonMode in [false, true]:
       for value in [JsonNode(nil), newJObject(), %*{"default_base_source": ""}]:
         f.configure(value)
-        checkLaunch(f.invoke(jsonMode), "images:ubuntu/25.10")
+        checkLaunch(f.invoke(jsonMode), "images:ubuntu/26.04")
+        checkLaunch(f.invoke(jsonMode, @["--fresh"]), "images:ubuntu/26.04")
 
   test "shell-looking image is one literal argument and cannot inject":
     let marker = f.sandbox.home / "injected"

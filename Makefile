@@ -1,4 +1,4 @@
-.PHONY: all clean test check check-versions check-examples test-live dev-setup deps-update size-check FORCE
+.PHONY: all clean test check check-versions check-examples test-live test-live-fresh dev-setup deps-update size-check FORCE
 
 NIMFLAGS = -d:release --opt:size
 NIM_TEST_FLAGS ?= --hints:off
@@ -69,6 +69,9 @@ check-examples: bin/ocdev
 test-live: bin/ocdev
 	@test "$$OCDEV_LIVE_TESTS" = 1 || (echo 'Set OCDEV_LIVE_TESTS=1 to authorize live container operations'; exit 1)
 	bash cmd/ocdev/tests/recipe_smoke.sh
+
+test-live-fresh: bin/ocdev
+	bash cmd/ocdev/tests/fresh_smoke.sh
 
 clean:
 	rm -f bin/ocdev-debug bin/test-all bin/test-recipes $(sort $(TEST_BINS))

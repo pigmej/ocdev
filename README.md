@@ -109,8 +109,8 @@ For a new environment, choose an unused name. This example uses `demo`,
 which Incus displays as `ocdev-demo`.
 
 The `--fresh` flag uses the image in your configuration and ignores the
-default clone source. To see whether the built-in image is available, run
-`incus image info images:ubuntu/25.10`. If the alias is unavailable,
+default clone source. The built-in image is Ubuntu 26.04 LTS. To check it, run
+`incus image info images:ubuntu/26.04`. If the alias is unavailable,
 [choose another Ubuntu image](docs/commands.md#user-defaults) before you
 create the environment.
 

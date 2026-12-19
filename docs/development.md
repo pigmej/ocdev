@@ -144,6 +144,42 @@ release contains a tar archive and a SHA-256 checksum file.
 Use a disposable Incus server with its own storage, network and host ports.
 A separate project alone cannot isolate host files or ports.
 
+### Fresh Ubuntu installation
+
+Run this test as a regular user in `incus-admin` on the disposable server.
+It probes SSH through `127.0.0.1`. Install `jq`, GNU `timeout` and OpenBSD
+`nc`. Keep other clients out and leave every project on the server empty.
+The client needs permission to list instances across all projects.
+
+Use a private Incus client configuration. Set its default remote and current
+project to the pair you supply below. Give the project a name starting with
+`ocdev-test-` and set `user.ocdev-test=true` and `features.profiles=true`.
+Prepare the project's `default` profile with a root disk and a network
+interface. The `ocdev` profile needs `security.nesting=true`,
+`security.syscalls.intercept.mknod=true` and
+`security.syscalls.intercept.setxattr=true` for Docker. Review both profiles
+for isolation. Exclude host mounts, shared volumes and raw LXC settings.
+Allow the image download and outbound access for guest setup.
+
+```sh
+OCDEV_LIVE_TESTS=1 \
+OCDEV_TEST_TARGET=lab:ocdev-test-fresh \
+OCDEV_TEST_INCUS_CONF=/private/test-client \
+make test-live-fresh
+```
+
+The test uses a temporary home and the built-in image. It checks Ubuntu
+26.04, the SSH greeting on the assigned port, and `docker info` and
+`docker compose version` as `dev`. Each service gets a minute to become
+ready. The test records the UUID of the only new instance and checks it
+against `ocdev inspect` before guest commands and cleanup. After success
+or a failed check it deletes the verified guest and compares the final
+inventory with the empty starting inventory. If the target or UUID changes,
+cleanup stops. Review the reported instance and temporary home manually.
+Neither `make check` nor CI runs this live test.
+
+### Recipe and lifecycle tests
+
 1. Prepare a dedicated Incus client configuration.
 2. Select a project named `ocdev-test-…` with `features.profiles=true`
    and `user.ocdev-test=true`. Keep other clients out of this project

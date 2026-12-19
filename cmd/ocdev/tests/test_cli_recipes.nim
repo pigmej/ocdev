@@ -125,7 +125,7 @@ proc liveScript(f: Fixture; script: string; scenario = "success"): RunResult =
   # Bash gets only the utilities it needs and the compiled fake. Never inherit
   # a real Incus command or the caller's client configuration.
   let s = f.sandbox
-  for tool in ["jq", "mktemp", "rm"]:
+  for tool in ["jq", "mktemp", "rm", "timeout", "sleep"]:
     let dest = s.home / tool
     if not fileExists(dest): createSymlink(findExe(tool), dest)
   let conf = s.home / "incus-test"
@@ -139,6 +139,12 @@ proc liveScript(f: Fixture; script: string; scenario = "success"): RunResult =
   s.env["OCDEV_TEST_RECIPE"] = f.recipe
   s.env["OCDEV_TEST_TASK"] = "test"
   s.env["FAKE_LIVE"] = scenario
+  if script == "fresh_smoke.sh":
+    s.env.del("OCDEV_TEST_RECIPE")
+    copyFile(fakeBinary, s.home / "nc")
+    setFilePermissions(s.home / "nc", {fpUserRead, fpUserWrite, fpUserExec})
+  if scenario == "disabled": s.env.del("OCDEV_LIVE_TESTS")
+  if scenario == "no-config": s.env.del("OCDEV_TEST_INCUS_CONF")
   if scenario == "missing": s.env.del("OCDEV_TEST_TARGET")
   f.definition["hooks"] = newJObject()
   if scenario == "task-failed": f.definition["tasks"]["test"]["command"] = %"FAIL"
@@ -249,6 +255,76 @@ suite "Compiled CLI recipes":
     check result.code != 0
     check "Cleanup refused or failed" in result.error
     check readJson(f.state).len == 2
+    for call in f.calls():
+      if call[0].getStr == "delete": check call.len == 2
+
+  test "fresh test refuses missing isolation and shared disks before launch":
+    let before = readJson(f.state)
+    check f.liveScript("fresh_smoke.sh").code != 0
+    check readJson(f.state) == before
+    writeJson(f.state, newJObject())
+    for scenario in ["disabled", "missing", "no-config", "unmarked", "host-disk", "missing-profile"]:
+      check f.liveScript("fresh_smoke.sh", scenario).code != 0
+    for call in f.calls(): check call[0].getStr in ["remote", "project", "query", "list"]
+
+  test "fresh test checks Ubuntu, assigned SSH and Docker as dev and removes one guest":
+    writeJson(f.state, newJObject())
+    check f.liveScript("fresh_smoke.sh").code == 0
+    check readJson(f.state).len == 0
+    var instance, sshPort: string
+    var commands: seq[string]
+    var deletes = 0
+    for call in f.calls():
+      let a = call.to(seq[string])
+      case a[0]
+      of "launch":
+        check a[1] == "images:ubuntu/26.04"
+        check instance == ""
+        instance = a[2]
+      of "config":
+        check a[3] == instance
+        if a[4] == "ssh-proxy": sshPort = a[6].split(':')[^1]
+        check a[5] != "disk"
+      of "exec":
+        check a[1] == instance
+        if "runuser" in a:
+          check a[6 .. 9] == @["runuser", "-u", "dev", "--"]
+          commands.add(a[10 .. ^1].join(" "))
+      of "delete":
+        inc deletes
+        check a == @["delete", instance]
+      of "copy", "snapshot", "start": fail()
+      else: discard
+    check deletes == 1
+    check instance.startsWith("ocdev-smoke-")
+    check sshPort.len > 0
+    check readJson(s.home / "ssh-probe") == %*["-d", "-w", "3", "127.0.0.1", sshPort]
+    require commands.len == 3
+    check "/etc/os-release" in commands[0] and "26.04" in commands[0]
+    check commands[1 .. 2] == @["docker info", "docker compose version"]
+
+  test "fresh test never removes unverified guests, collisions or replacements":
+    for scenario in ["collision", "launch-failed", "target-changed", "missing-uuid",
+                     "inspect-mismatch", "before-cleanup"]:
+      writeJson(f.state, newJObject())
+      let offset = f.calls().len
+      let r = f.liveScript("fresh_smoke.sh", scenario)
+      check r.code != 0
+      for call in f.calls()[offset .. ^1]:
+        check call[0].getStr notin ["stop", "delete"]
+        if scenario != "before-cleanup": check "runuser" notin call.to(seq[string])
+      if scenario in ["collision", "before-cleanup"]:
+        check "another-owner" in readFile(f.state)
+        check "Unexpected final inventory" in r.error
+
+  test "fresh test cleans up on guest failure and reports a failed deletion":
+    writeJson(f.state, newJObject())
+    let wrong = f.liveScript("fresh_smoke.sh", "wrong-os")
+    check wrong.code != 0 and "Expected Ubuntu 26.04" in wrong.error
+    check readJson(f.state).len == 0
+    let failed = f.liveScript("fresh_smoke.sh", "delete-failed")
+    check failed.code != 0 and "Cleanup refused or failed" in failed.error
+    check readJson(f.state).len == 1
     for call in f.calls():
       if call[0].getStr == "delete": check call.len == 2
 

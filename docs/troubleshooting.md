@@ -75,8 +75,8 @@ The `exec` command takes the name directly, as in `ocdev exec demo -- pwd`.
 | Symptom | What to do |
 | --- | --- |
 | Unexpected clone or invalid configuration | Review `~/.ocdev/config.json` and [how ocdev chooses a source](commands.md#choose-a-source). `--fresh` ignores a valid clone default. If the configuration is invalid, you still need to correct it. |
-| Image alias unavailable | Run `incus image info images:ubuntu/25.10` or use the alias in your configuration. Set `base_image` to an available Ubuntu image. |
-| Network or package installation failed | Before it installs packages, ocdev runs `ping` against `archive.ubuntu.com`. Make sure that the image includes `ping`. The guest must resolve names, send ICMP requests and reach package repositories. |
+| Image alias unavailable | Run `incus image info images:ubuntu/26.04` or use the alias in your configuration. Set `base_image` to an available Ubuntu image. |
+| Network or package installation failed | ocdev retries the package repositories while the network starts. Check guest DNS and repository access. On Ubuntu 26.04, enable `universe` for `docker.io` and `docker-compose-v2`. |
 | Fast clone unavailable | Run `incus storage list`. Find the pool for the source's root disk. If it uses `dir`, choose a source on a copy-on-write pool. |
 | A port reservation already exists | Compare the reservation with the instance and any creation in progress. A concurrent or failed operation can still hold the reservation. |
 | A custom post-create script failed | ocdev keeps the environment and its ports. Use `ocdev shell --name=demo` to inspect the guest. If the script fails during execution, it stays at `/tmp/ocdev-post-create.sh` in the guest. |

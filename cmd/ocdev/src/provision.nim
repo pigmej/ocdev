@@ -4,28 +4,17 @@ import std/strutils
 const ProvisionScript* = """
 set -e
 
-# Wait for network (up to 60 seconds)
-network_ready=false
-for i in {1..60}; do
-    if ping -c1 -W1 archive.ubuntu.com &>/dev/null; then
-        network_ready=true
-        break
-    fi
-    sleep 1
-done
-
-if [[ "$network_ready" != "true" ]]; then
-    echo "ERROR: Network not available after 60 seconds" >&2
-    exit 1
-fi
-
-# Update and install packages
+# Retry the actual repositories while the guest network comes up.
 export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y --no-install-recommends \
+apt-get -o Acquire::Retries=6 -o APT::Update::Error-Mode=any update
+# Ubuntu 26.04 provides the Compose plugin. Older custom images may only
+# provide the original package.
+compose=docker-compose-v2
+if ! apt-cache show "$compose" >/dev/null 2>&1; then compose=docker-compose; fi
+apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
     openssh-server \
     docker.io \
-    docker-compose \
+    "$compose" \
     curl \
     git \
     ca-certificates \
