@@ -10,17 +10,13 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        nim: ["2.2.x", "2.4.x"]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - uses: jiro4989/setup-nim-action@v2
         with:
-          nim-version: ${{ matrix.nim }}
+          nim-version: "2.4.x"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Install dependencies
         run: |

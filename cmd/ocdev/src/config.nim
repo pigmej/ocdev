@@ -1,4 +1,7 @@
 ## Configuration constants and types for ocdev
+when (NimMajor, NimMinor) < (2, 4):
+  {.fatal: "ocdev requires Nim 2.4.0 or newer. Upgrade Nim and rerun make dev-setup.".}
+
 import std/[json, os, posix, strutils]
 
 const

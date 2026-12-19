@@ -40,8 +40,9 @@ This is especially useful when you need to run **complex projects requiring mult
 
 ## Installation
 
-Linux CI tests source builds with Nim 2.2.x and 2.4.x. Install Nim and Atlas
-to build locally. Release binaries need neither tool.
+Source builds require Nim 2.4.0 or newer and Atlas. Linux CI and releases
+use Nim 2.4.x. After upgrading Nim, rerun `make dev-setup`.
+Release binaries need neither tool.
 Atlas installs the dependencies declared in `cmd/ocdev/ocdev.nimble` into the
 project-local `cmd/ocdev/deps/` directory:
 
