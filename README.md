@@ -86,11 +86,20 @@ exactly `v0.3.0`; existing release tags and published assets are not changed.
 
 ## Testing
 
-After `make dev-setup`, run `make test` on Linux with Bash and jq installed. The unit and integration tests
-are written in Nim and use compiled fake Incus executables; they require neither
-Python nor a live Incus daemon. Test binaries are built into `bin/` using the
-same project-local Atlas dependencies as ocdev. Version regression tests also
-require Git and GNU Make; run them separately with `make test-version`.
+On Linux, install Nim 2.4, Atlas, a C toolchain, Git, GNU Make, Bash, jq and
+the usual binary utilities including `strip`. Run `make dev-setup` once, then
+`make check` for the same checks as CI. It runs the offline tests, compares
+both CLI versions with the resolved build version and validates every public
+recipe and project. Repeat it without downloading packages or running Incus.
+
+`make test` runs only the offline suites. These use private homes and compiled
+fake Incus executables. Run `make test-version` for the minimal Git and archive
+build fixtures. To add a suite, put `test_widget.nim` in `cmd/ocdev/tests/`
+and add `$(eval $(call suite,widget))` beside the other Makefile declarations.
+For a suite needing the CLI and a fixture from `tests/fixtures/`, use
+`$(eval $(call suite,widget,ocdev fake_widget,test-widget))`. The binaries
+are passed as absolute paths in that order. The final field adds a focused
+target and can be omitted.
 
 Use `make test-list-json` for listing contracts, `make test-create-config` for
 create defaults and `--fresh`, `make test-exec` for direct command execution,

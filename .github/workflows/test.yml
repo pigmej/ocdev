@@ -23,19 +23,5 @@ jobs:
           nim --version
           atlas --version
           make dev-setup
-      - name: Build and run isolated tests
-        run: |
-          make test
-          make bin/ocdev-debug
-          version=$(git describe --tags --always --dirty)
-          test "$(bin/ocdev --version)" = "$version"
-          test "$(bin/ocdev-debug --version)" = "$version"
-      - name: Validate public examples
-        shell: bash
-        run: |
-          for recipe in examples/recipes/*.yaml; do
-            bin/ocdev recipe validate "$recipe" --json | jq -e '.valid == true'
-          done
-          for project in examples/projects/*/project.yaml; do
-            bin/ocdev project validate "$project" --json | jq -e '.valid == true'
-          done
+      - name: Check offline tests, versions and examples
+        run: make check
