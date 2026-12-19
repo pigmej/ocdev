@@ -423,12 +423,10 @@ proc checkSourceContainer(source: string): bool =
 proc cmdCreate*(name: string, postCreate = "", fromSnapshot = "", `from` = "", fresh = false): int =
   ## Create a new development container
   ##
-  ## Creates an Incus container with:
-  ## - SSH access on allocated port (2200, 2210, 2220, ...)
-  ## - Service ports (10 ports starting at corresponding 2300+)
-  ## - Host directory mounts (~/.config, ~/.opencode, ~/.claude, ~/.codex, ~/.omp, ~/.ssh, ~/.gitconfig)
-  ## - Docker-in-container support
-  ## - Dev user with matching UID and passwordless sudo
+  ## Fresh environments get the available host mounts from devices.nim,
+  ## Docker support and a dev account with matching UID and passwordless sudo.
+  ## Clones inherit the source filesystem and disk mounts. Both paths allocate
+  ## a new SSH port and ten service ports starting 100 ports above it.
 
   let createConfig = try:
     loadCreateConfig()
@@ -727,9 +725,9 @@ proc cmdBind*(name: string, port = "", list = false): int =
   ## Bind a container port to the host, or list current bindings
   ##
   ## Examples:
-  ##   ocdev bind myvm 5173           # Bind host:5173 -> container:5173
-  ##   ocdev bind myvm 3000:8080      # Bind host:8080 -> container:3000
-  ##   ocdev bind myvm --list         # List current dynamic bindings
+  ##   ocdev bind --name=myvm --port=5173       # Host 5173 to guest 5173
+  ##   ocdev bind --name=myvm --port=3000:8080  # Host 8080 to guest 3000
+  ##   ocdev bind --name=myvm --list            # List dynamic bindings
   
   let prereq = checkPrerequisites()
   if prereq != 0:
@@ -788,7 +786,7 @@ proc cmdUnbind*(name: string, port: int): int =
   ## Remove a port binding from a container
   ##
   ## Examples:
-  ##   ocdev unbind myvm 5173         # Remove binding on host port 5173
+  ##   ocdev unbind --name=myvm --port=5173  # Remove binding on host port 5173
   
   let prereq = checkPrerequisites()
   if prereq != 0:
@@ -823,12 +821,11 @@ proc cmdUnbind*(name: string, port: int): int =
 proc rebindPort(name, port, pinnedOwner: string; discoverOwner: bool): int =
   ## Rebind a port to a different container, unbinding from the current owner first
   ##
-  ## If the port is already bound to another container, it will be unbound first.
-  ## If the port is not bound anywhere, it will simply be bound to the target.
+  ## A failure adding the new binding can leave the host port unbound.
   ##
   ## Examples:
-  ##   ocdev rebind myvm 5173           # Move binding of port 5173 to myvm
-  ##   ocdev rebind myvm 3000:8080      # Move host:8080 -> container:3000 to myvm
+  ##   ocdev rebind --name=myvm --port=5173
+  ##   ocdev rebind --name=myvm --port=3000:8080
 
   let prereq = checkPrerequisites()
   if prereq != 0:
@@ -908,17 +905,16 @@ proc cmdRebindFrom*(name, port, owner: string): int =
 proc cmdExport*(name: string, output = ""): int =
   ## Export a container as a portable tarball
   ##
-  ## Creates a full backup of the container using 'incus export'.
-  ## The resulting file can be transferred to another server and
-  ## imported with 'ocdev import'.
+  ## Uses 'incus export --instance-only' to omit snapshots. Known mounts
+  ## and standard proxies are temporarily detached. Check the devices
+  ## after export even on success because restoration can fail separately.
   ##
-  ## Works on both running and stopped containers. For maximum
-  ## consistency, stop the container first, but for dev environments
-  ## exporting while running is fine.
+  ## Exporting a running container can interrupt access and capture
+  ## inconsistent filesystem state.
   ##
   ## Examples:
-  ##   ocdev export myvm
-  ##   ocdev export myvm --output /tmp/myvm.tar.gz
+  ##   ocdev export --name=myvm
+  ##   ocdev export --name=myvm --output=./myvm.tar.gz
 
   let prereq = checkPrerequisites()
   if prereq != 0:
@@ -978,7 +974,7 @@ proc cmdImport*(name: string, file: string): int =
   ## the new host.
   ##
   ## Examples:
-  ##   ocdev import myvm --file /tmp/myvm.tar.gz
+  ##   ocdev import --name=restored --file=./myvm.tar.gz
 
   let prereq = checkPrerequisites()
   if prereq != 0:
