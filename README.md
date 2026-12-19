@@ -43,15 +43,23 @@ This is especially useful when you need to run **complex projects requiring mult
 Source builds require Nim 2.4.0 or newer and Atlas. Linux CI and releases
 use Nim 2.4.x. After upgrading Nim, rerun `make dev-setup`.
 Release binaries need neither tool.
-Atlas installs the dependencies declared in `cmd/ocdev/ocdev.nimble` into the
-project-local `cmd/ocdev/deps/` directory:
+Run these commands from the repository root. Atlas replays the Git revisions
+in `cmd/ocdev/atlas.lock` into `cmd/ocdev/deps/` and generates a local
+`nim.cfg` with global Nimble lookup disabled. These generated files stay local to the checkout.
 
 ```bash
 make dev-setup
 make
 ```
 
-From the repository root:
+For a deliberate update, edit `cmd/ocdev/ocdev.nimble` if needed and run
+`make deps-update` with jq installed. This resolves the graph and keeps only
+the dependency entries from `atlas pin`, so replay cannot overwrite the
+manifest. Review the lock diff for public URLs, relative paths and exact
+commits, then run `make dev-setup` and the tests before committing. Setup was
+tested with Atlas 0.16.3 bundled with Nim 2.4.4.
+
+To install the built binary:
 
 ```bash
 mkdir -p ~/.local/bin

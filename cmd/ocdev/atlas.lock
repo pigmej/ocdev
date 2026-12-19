@@ -1,0 +1,22 @@
+{
+  "items": {
+    "cligen": {
+      "dir": "$deps/cligen",
+      "url": "https://github.com/c-blake/cligen",
+      "commit": "110228e1be4fdf7b0deda80391dacc797d17e1c2",
+      "version": ""
+    },
+    "NimYAML": {
+      "dir": "$deps/yaml",
+      "url": "https://github.com/flyx/NimYAML",
+      "commit": "204e95cd521eaaed8535d36742023d65938244a0",
+      "version": ""
+    },
+    "checksums": {
+      "dir": "$deps/checksums",
+      "url": "https://github.com/nim-lang/checksums",
+      "commit": "0845c735a9746188b2257ee2cff672eb6ec26e8a",
+      "version": ""
+    }
+  }
+}

@@ -1,4 +1,4 @@
-.PHONY: all clean test test-version test-list-json test-create-config test-exec test-recipes test-live dev-setup FORCE
+.PHONY: all clean test test-version test-list-json test-create-config test-exec test-recipes test-live dev-setup deps-update FORCE
 
 NIMFLAGS = -d:release --opt:size
 NIM_TEST_FLAGS ?= --hints:off
@@ -84,7 +84,14 @@ clean:
 
 # Development helpers
 dev-setup:
-	cd cmd/ocdev && atlas init && atlas install
+	@test -s cmd/ocdev/atlas.lock || { echo 'Missing cmd/ocdev/atlas.lock. Restore it from Git before running make dev-setup.' >&2; exit 1; }
+	cd cmd/ocdev && atlas init && atlas rep
+
+# Replay should generate local compiler paths and never overwrite ocdev.nimble.
+deps-update:
+	cd cmd/ocdev && atlas init && atlas --update install && atlas pin deps/resolved.lock && \
+		jq -e 'select(.items | length > 0) | {items}' deps/resolved.lock > deps/updated.lock && \
+		mv deps/updated.lock atlas.lock
 
 size-check: bin/ocdev
 	@echo "Binary size: $$(du -h bin/ocdev | cut -f1)"
