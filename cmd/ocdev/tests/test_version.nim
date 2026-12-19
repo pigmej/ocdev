@@ -22,6 +22,9 @@ s.env["GIT_COMMITTER_EMAIL"] = "version@example.invalid"
 # The choosenim launcher resolves its toolchain through HOME. Git configuration
 # is isolated above; the miniature CLI never reads application configuration.
 s.env["HOME"] = getHomeDir()
+# The miniature CLI has the same module name as the real one. Keep its
+# generated C and object files private even when other builds run in parallel.
+s.env["XDG_CACHE_HOME"] = s.home / "cache"
 
 proc run(binary: string; args: seq[string]): string =
   let r = s.run(findExe(binary), args, timeoutMs = 120000)

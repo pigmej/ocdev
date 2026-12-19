@@ -54,12 +54,136 @@ proc calls(f: Fixture): seq[JsonNode] =
     for line in readFile(f.sandbox.home / "calls").splitLines():
       if line.len > 0: result.add(parseJson(line))
 
+proc liveScript(f: Fixture; script: string; scenario = "success"): RunResult =
+  # Bash gets only the utilities it needs and the compiled fake. Never inherit
+  # a real Incus command or the caller's client configuration.
+  let s = f.sandbox
+  for tool in ["jq", "mktemp", "rm"]:
+    let dest = s.home / tool
+    if not fileExists(dest): createSymlink(findExe(tool), dest)
+  let conf = s.home / "incus-test"
+  createDir(conf)
+  writeFile(conf / "config.yml", "")
+  s.env["TMPDIR"] = s.home
+  s.env["OCDEV_LIVE_TESTS"] = "1"
+  s.env["OCDEV_TEST_TARGET"] = "fixture:ocdev-test-cli"
+  s.env["OCDEV_TEST_INCUS_CONF"] = conf
+  s.env["OCDEV_TEST_BINARY"] = binary
+  s.env["OCDEV_TEST_RECIPE"] = f.recipe
+  s.env["OCDEV_TEST_TASK"] = "test"
+  s.env["FAKE_LIVE"] = scenario
+  if scenario == "missing": s.env.del("OCDEV_TEST_TARGET")
+  f.definition["hooks"] = newJObject()
+  if scenario == "task-failed": f.definition["tasks"]["test"]["command"] = %"FAIL"
+  f.persist()
+  result = s.run(findExe("bash"), @["cmd/ocdev/tests/" & script])
+  checkpoint result.error
+
 suite "Compiled CLI recipes":
   setup:
     let f = newFixture()
     let s = f.sandbox
   teardown:
     s.close()
+
+  test "existing running and stopped environments survive reads, creation and cleanup":
+    let dir = s.home / ".ocdev"
+    createDir(dir / "environments")
+    let record = dir / "environments/existing.json"
+    let digest = f.cli(@["recipe", "validate", f.recipe])["digest"]
+    writeJson(record, %*{"name": "existing", "uuid": "existing-uuid", "recipe": f.definition,
+      "digest": digest, "project": nil, "setupStatus": "complete"})
+    let original = readFile(record)
+    let allocations = "base:2200\nexisting:2210\n"
+    writeFile(dir / "ports", allocations)
+    let protected = readJson(f.state)
+    protected["ocdev-base"]["expanded_devices"]["host-config"] = %*{"type": "disk", "path": "/home/dev/.config"}
+    protected["ocdev-base"]["snapshots"] = %*["ready"]
+    protected["ocdev-existing"] = %*{"name": "ocdev-existing", "status": "Stopped",
+      "config": {"volatile.uuid": "existing-uuid"}, "snapshots": ["saved"],
+      "expanded_devices": {
+        "ssh-proxy": {"type": "proxy", "listen": "tcp:0.0.0.0:2210"},
+        "svc-proxy-0": {"type": "proxy", "listen": "tcp:0.0.0.0:2310"},
+        "dyn-8080": {"type": "proxy", "listen": "tcp:0.0.0.0:8080", "connect": "tcp:127.0.0.1:3000"},
+        "host-ssh": {"type": "disk", "path": "/home/dev/.ssh"}}}
+    writeJson(f.state, protected)
+    check f.cli(@["list"]).len == 2
+    check f.cli(@["inspect", "existing"])["identityMatches"].getBool
+    check f.cli(@["inspect", "base"])["uuid"].getStr == "base-uuid"
+    check f.cli(@["ports"])[1]["status"].getStr == "Stopped"
+    check f.cli(@["ssh", "base"])["ssh_port"].getInt == 2200
+    check f.cli(@["doctor"])["ok"].getBool
+    discard f.create()
+    discard f.cli(@["delete", "demo"])
+    s.env["FAIL_START"] = "1"
+    discard f.cli(@["create", "retry", "--from", "base/ready"], ok = false)
+    check readJson(f.state) == protected
+    check readFile(record) == original
+    check readFile(dir / "ports") == allocations
+    for call in f.calls():
+      let action = call[0].getStr
+      case action
+      of "list", "info", "query", "snapshot": discard
+      of "copy": check call[2].getStr in ["ocdev-demo", "ocdev-retry"]
+      of "config": check call[3].getStr in ["ocdev-demo", "ocdev-retry"]
+      of "start", "stop", "exec": check call[1].getStr in ["ocdev-demo", "ocdev-retry"]
+      of "delete": check call[call.len - 1].getStr in ["ocdev-demo", "ocdev-retry"]
+      else: fail()
+
+  test "both live scripts refuse unverified projects before any write":
+    for script in ["recipe_smoke.sh", "integration.sh"]:
+      for scenario in ["missing", "unmarked", "host-disk"]:
+        check f.liveScript(script, scenario).code != 0
+    for call in f.calls(): check call[0].getStr in ["remote", "project", "query", "list"]
+
+  test "both live scripts create and remove only a verified disposable clone":
+    let before = readJson(f.state)
+    for script in ["recipe_smoke.sh", "integration.sh"]:
+      let offset = f.calls().len
+      check f.liveScript(script).code == 0
+      var created = ""
+      var deletes = 0
+      for call in f.calls()[offset .. ^1]:
+        if call[0].getStr == "copy": created = call[2].getStr
+        if call[0].getStr == "delete":
+          check call == %*["delete", created]
+          inc deletes
+      check created.startsWith("ocdev-smoke-")
+      check deletes == 1
+      check readJson(f.state) == before
+
+  test "live smoke keeps replacements and never deletes after failed creation":
+    for scenario in ["collision", "replacement"]:
+      let clean = readJson(f.state)
+      let offset = f.calls().len
+      check f.liveScript("recipe_smoke.sh", scenario).code != 0
+      let data = readJson(f.state)
+      check data.len == 2
+      for key, item in data:
+        if key != "ocdev-base": check item["config"]["volatile.uuid"].getStr == "another-owner"
+      for call in f.calls()[offset .. ^1]:
+        check call[0].getStr notin ["stop", "delete"]
+      writeJson(f.state, clean)
+
+  test "live task failure cleans only the confirmed clone and a busy port never moves":
+    let before = readJson(f.state)
+    check f.liveScript("integration.sh", "occupied").code != 0
+    check readJson(f.state) == before
+    check f.liveScript("recipe_smoke.sh", "task-failed").code != 0
+    check readJson(f.state) == before
+    var deletes = 0
+    for call in f.calls():
+      if call[0].getStr == "delete": inc deletes
+      if call[0].getStr == "config": check call[3].getStr != "ocdev-base"
+    check deletes == 2
+
+  test "live cleanup reports failure without forcing deletion":
+    let result = f.liveScript("recipe_smoke.sh", "delete-failed")
+    check result.code != 0
+    check "Cleanup refused or failed" in result.error
+    check readJson(f.state).len == 2
+    for call in f.calls():
+      if call[0].getStr == "delete": check call.len == 2
 
   test "full recipe CLI JSON and legacy routes":
     discard f.cli(@["recipe", "validate", f.recipe])

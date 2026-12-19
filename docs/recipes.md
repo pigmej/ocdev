@@ -115,16 +115,22 @@ Source builds use Nim and Atlas. `make dev-setup` initializes Atlas and installs
 
 `make test` builds and runs Nim `unittest` suites and compiled Nim fake-Incus executables on Linux, with no Python dependency and no live daemon access. Each integration test has an isolated home/backend state; subprocesses have separate stdout/stderr capture, deadlines, and cleanup. The engine harness is a normal Nim source file built with the same Atlas configuration, not generated at test runtime. Coverage includes schema/registry behavior, JSON contracts, concurrent clones, failed hooks, real-shell atomic seed replacement, UUID protection, recovery, and service projections. `make test-list-json`, `make test-create-config`, `make test-exec`, and `make test-recipes` run focused subsets; all test binaries live under ignored `bin/`.
 
-A live smoke test is separately opt-in and executes trusted recipe code:
+The offline suites use Bash and jq to exercise the live scripts against a fake backend. They never need an Incus server.
+
+### Optional live tests
+
+Use a disposable Incus server with its own storage, network and host ports. Create a dedicated client configuration pointing to that server and select an exclusive project named `ocdev-test-…` with `features.profiles=true` and `user.ocdev-test=true`. No other client should change it during the run. Its only instance must be a disposable recipe source. Review the snapshot, inherited devices, hooks and task beforehand. Use no personal mounts, secrets, production endpoints or shared volumes. A project by itself does not isolate host ports or files.
 
 ```sh
 OCDEV_LIVE_TESTS=1 \
+OCDEV_TEST_TARGET=lab:ocdev-test-smoke \
+OCDEV_TEST_INCUS_CONF=/private/test-client \
 OCDEV_TEST_RECIPE=/private/test-recipe.yaml \
 OCDEV_TEST_TASK=test \
 make test-live
 ```
 
-Use only a prepared disposable test snapshot and harmless task; optionally set `OCDEV_TEST_SERVICES=1`. The script requests normal deletion on exit and reports failed cleanup rather than bypassing hooks. No live smoke test was run during this implementation.
+Set `OCDEV_TEST_SERVICES=1` to check services. The same settings also work with `bash cmd/ocdev/tests/integration.sh` for lifecycle and binding checks. Both scripts use a temporary home, compare the instance inventory before and after the test, and verify the target and clone UUID before changing or deleting the clone. The legacy script binds a random port before exercising rebind on that same owner. Cleanup uses the normal recipe hooks. If creation, identity verification or cleanup fails, inspect the reported project and temporary home. Never delete an instance based on its name alone.
 
 ## Snapshot trust and private configuration
 
