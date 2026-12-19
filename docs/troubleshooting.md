@@ -131,25 +131,23 @@ keep an administrative connection open.
 
 ## After an export
 
-During export, ocdev temporarily removes known mounts and the SSH and
-service proxies. Even after it writes the archive, ocdev can fail to
-restore a device. For a planned export, run these commands on the host
-before and after the export.
+ocdev keeps the original environment's devices attached. It uses a stopped
+temporary copy and publishes the archive only after it cleans up that copy.
+If export fails, check the following before you retry.
 
-```sh
-ocdev inspect demo --json
-ocdev ssh --name=demo
-ocdev bindings --json
-incus config device show ocdev-demo
-```
+- Check free space in the Incus pool and in the output directory. Choose
+  a new filename on a filesystem that supports hard links. ocdev leaves
+  existing files and symlinks alone.
+- If a standard device remains on the copy, check whether a profile
+  supplies it. Avoid editing shared profiles to make an export work.
+- If cleanup fails or ocdev loses track of the copy, inspect the reported
+  instance, its UUID and the Incus operation history. A `tmp-ocdev-` name
+  alone does not establish ownership. Never remove an instance you cannot
+  positively identify.
 
-Compare the two Incus device lists. Local port assignments alone cannot
-tell you whether a listener returned. Compare the instance UUID, device
-names, mount sources, permissions, proxy addresses and destinations
-in the guest. Keep the output private because it can contain host paths.
-
-If anything differs, keep the original configuration for recovery.
-Do not repeat the export or move ports to try to fix the problem.
+The archive has the temporary copy's identity. Import it under a new name
+and check `ocdev inspect restored --json` and `ocdev ssh --name=restored`
+before using it.
 
 ## Where local state lives
 

@@ -46,7 +46,7 @@ proc deviceExists*(containerName, deviceName: string): bool =
   return false
 
 proc removeArchiveDevices*(containerName: string, names: openArray[string]) =
-  ## Export and import have historically attempted each removal independently.
+  ## Best-effort removal of old host mounts during import.
   for device in names:
     if deviceExists(containerName, device):
       discard execCmd("incus config device remove " & quoteShell(containerName) & " " & quoteShell(device))

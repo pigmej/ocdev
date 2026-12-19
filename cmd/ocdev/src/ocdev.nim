@@ -106,7 +106,7 @@ when isMainModule:
      short = {"name": 'n', "output": 'o', "version": '\0'},
      help = {
        "version": noVer,
-       "name": "Container name (stopping first recommended)",
+       "name": "Source container name (export uses a separate stopped copy)",
        "output": "Output file path (default: ./<name>.tar.gz)"
      }],
     [cmdImport, cmdName = "import",

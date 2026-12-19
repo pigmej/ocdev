@@ -264,18 +264,22 @@ mounts and to external services can survive deletion.
 
 ## Export and import
 
-> [!WARNING]
-> Do not export an environment that needs uninterrupted access. During
-> export, ocdev temporarily detaches known host mounts and standard
-> proxies. It can fail to restore them even after it writes the archive.
-> See [export recovery](troubleshooting.md#after-an-export).
+Choose an unused path and run
+`ocdev export --name=demo --output=./demo.tar.gz`. The default path is
+`./demo.tar.gz`. Allow space for both a temporary Incus copy and the
+archive. On a pool without copy-on-write, the copy can be as large as
+the source.
 
-If you can take the environment out of service, record its devices and
-bindings first. Choose an unused output path. To export the environment,
-run `ocdev export --name=demo --output=./demo.tar.gz`. The default path is
-`./demo.tar.gz`. ocdev uses the Incus flag `--instance-only` to omit snapshots.
-Keep the archive private because it can still contain custom devices and
-dynamic proxies.
+ocdev copies the instance without its snapshots and leaves the source's
+devices attached. It removes the standard host mounts and proxies from the
+stopped copy, verifies the result, then exports the copy. The archive has
+the copy's identity and automatic startup disabled. Keep it private.
+Custom devices and dynamic proxies can still contain host details.
+
+A running guest can change files as Incus copies them. For databases and
+other applications that need a consistent backup, use their backup tools
+first. See [export recovery](troubleshooting.md#after-an-export) if the
+copy, verification or cleanup fails.
 
 To import a trusted archive, choose a new environment name. For example,
 run `ocdev import --name=restored --file=./demo.tar.gz`. ocdev assigns

@@ -1,6 +1,6 @@
 ## Command implementations for ocdev
 import std/[os, osproc, strutils, strformat, posix, json, tempfiles, tables]
-import config, output, container, ports, devices, profile, provision, postinstall
+import config, output, container, ports, devices, profile, provision, postinstall, archive_export
 from automation import queryInventory
 
 const
@@ -903,68 +903,20 @@ proc cmdRebindFrom*(name, port, owner: string): int =
   rebindPort(name, port, owner, discoverOwner = false)
 
 proc cmdExport*(name: string, output = ""): int =
-  ## Export a container as a portable tarball
-  ##
-  ## Uses 'incus export --instance-only' to omit snapshots. Known mounts
-  ## and standard proxies are temporarily detached. Check the devices
-  ## after export even on success because restoration can fail separately.
-  ##
-  ## Exporting a running container can interrupt access and capture
-  ## inconsistent filesystem state.
-  ##
-  ## Examples:
-  ##   ocdev export --name=myvm
-  ##   ocdev export --name=myvm --output=./myvm.tar.gz
-
-  let prereq = checkPrerequisites()
-  if prereq != 0:
-    return prereq
-
-  # Validate name
+  ## Export a stopped copy without snapshots or standard host devices.
+  let prereq = checkPrerequisites(initialize = false)
+  if prereq != 0: return prereq
   let (valid, msg) = validateName(name)
   if not valid:
     error("Invalid name: " & msg)
     return ord(ecError)
-
   if not containerExists(name):
     error(fmt"Container '{name}' not found")
     return ord(ecNotFound)
-
-  if containerRunning(name):
-    warn("Container is running. Export will proceed but filesystem may not be fully consistent.")
-
-  let containerName = ContainerPrefix & name
-
-  # Determine output path
-  let outputPath = if output.len > 0: output
-                   else: getCurrentDir() / fmt"{name}.tar.gz"
-
-  # Temporarily remove host-specific devices (disk mounts, proxy ports)
-  # so the backup doesn't contain paths/ports tied to this host.
-  # We'll restore them after export.
-  info("Stripping host-specific devices before export...")
-  removeArchiveDevices(containerName, diskDeviceNames() & standardProxyNames())
-
-  # Export container (full backup including rootfs, without host-specific devices)
-  info(fmt"Exporting container '{name}'...")
-  let exitCode = execCmd(fmt"incus export {containerName} {quoteShell(outputPath)} --instance-only")
-
-  # Restore devices regardless of export result
-  info("Restoring host-specific devices...")
-  let port = getPort(name)
-  if port > 0:
-    if addProxyDevices(containerName, port) != 0:
-      warn("Failed to restore some proxy devices")
-  if addDiskMounts(containerName) != 0:
-    warn("Failed to restore some disk mounts")
-
-  if exitCode != 0:
-    error("Failed to export container")
-    return ord(ecError)
-
+  let outputPath = if output.len > 0: output else: getCurrentDir() / fmt"{name}.tar.gz"
+  if not exportArchive(ContainerPrefix & name, outputPath): return ord(ecError)
   success(fmt"Exported '{name}' to {outputPath}")
   info("Transfer this file to another server and use 'ocdev import' to restore.")
-  result = ord(ecSuccess)
 
 proc cmdImport*(name: string, file: string): int =
   ## Import a container from an exported tarball

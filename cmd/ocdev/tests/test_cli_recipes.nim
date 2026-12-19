@@ -87,6 +87,24 @@ proc deviceChanges(calls: seq[JsonNode], instance: string): seq[string] =
     elif call[0].getStr == "export": result.add("export")
     elif call == %*["exec", instance, "--", "bash", "/tmp/provision.sh"]: result.add("provision")
 
+proc checkExportTrace(calls: seq[JsonNode], source: string): string =
+  # Final state cannot reveal a temporary interruption of the source.
+  for call in calls:
+    let a = call.to(seq[string])
+    case a[0]
+    of "info", "list", "query": discard
+    of "copy":
+      check result == ""
+      check a[1] == source and a[2].startsWith("tmp-ocdev-") and a[2] != source
+      check "--instance-only" in a
+      result = a[2]
+    of "config":
+      if a[1] == "unset": check a == @["config", "unset", result, "user.ocdev.export"]
+      else: check a[1 .. 3] == @["device", "remove", result]
+    of "export": check a[1] == result and a[3] == "--instance-only"
+    of "delete": check a == @["delete", result]
+    else: fail()
+
 const PortsHeader = "NAME                 SSH      SERVICES        STATUS\n"
 
 proc statusCommand(f: Fixture, args: seq[string], listings = 1, errorCode = "",
@@ -684,29 +702,101 @@ suite "Compiled CLI recipes":
     changes.add("add host-ssh")
     check deviceChanges(f.calls(), "ocdev-moved") == changes
 
-  test "successful and failed exports restore standard devices and leave unrelated ones alone":
-    populateHome(s.home)
-    let ssh = f.cli(@["create", "demo", "--fresh"])["ssh_port"].getInt
+  test "running and stopped exports strip only the copy and restore under a new name":
+    let dir = s.home / ".ocdev"
+    createDir(dir)
+    writeFile(dir / "ports", "base:2200\n")
     var original = readJson(f.state)
+    let base = original["ocdev-base"]
+    base["snapshots"] = %*["ready"]
+    base["expanded_devices"] = expectedProxies(2200)
     let unrelated = %*{"data": {"type": "disk", "path": "/data"},
       "dyn-8020": {"type": "proxy", "listen": "tcp:0.0.0.0:8020", "connect": "tcp:127.0.0.1:80"}}
-    for key, device in unrelated: original["ocdev-demo"]["expanded_devices"][key] = device
-    writeJson(f.state, original)
-    var expected: seq[string]
-    for (name, _) in MountCases: expected.add("remove " & name)
-    for name in expectedProxies(ssh).keys: expected.add("remove " & name)
-    expected.add("export")
-    for name in expectedProxies(ssh).keys: expected.add("add " & name)
-    for (name, _) in MountCases: expected.add("add " & name)
-    for failExport in [false, true]:
-      if failExport: writeFile(s.home / "fail-export", "")
+    for key, device in unrelated: base["expanded_devices"][key] = device
+    for (name, path) in MountCases: base["expanded_devices"][name] = expectedDisk("/old/home", path)
+    let cwd = getCurrentDir()
+    setCurrentDir(s.home)
+    defer: setCurrentDir(cwd)
+    for status in ["Running", "Stopped"]:
+      base["status"] = %status
+      writeJson(f.state, original)
+      let archive = s.home / (if status == "Running": "base.tar.gz" else: "my archive.tar.gz")
+      let args = if status == "Running": @["export", "base"]
+                 else: @["export", "base", "--output", archive]
       let before = f.calls().len
-      let archive = s.home / ("export-" & $failExport)
-      discard f.cli(@["export", "demo", "--output", archive], ok = not failExport)
-      check fileExists(archive) == not failExport
+      let outp = f.cli(args)
+      check outp["output_path"].getStr == archive
+      check outp["status"].getStr == "completed"
+      check readJson(archive) == unrelated
       check readJson(s.home / "export-devices.json") == unrelated
       check readJson(f.state) == original
-      check deviceChanges(f.calls()[before .. ^1], "ocdev-demo") == expected
+      check readFile(dir / "ports") == "base:2200\n"
+      let calls = f.calls()[before .. ^1]
+      let tmp = checkExportTrace(calls, "ocdev-base")
+      check tmp.len > 0
+      check calls[^2 .. ^1] == @[%*["delete", tmp], %*["list", "--format=json"]]
+      check getFilePermissions(archive) == {fpUserRead, fpUserWrite}
+    let ssh = f.cli(@["import", "restored", "--file", s.home / "base.tar.gz"])["ssh_port"].getInt
+    let restored = readJson(f.state)
+    check restored["ocdev-base"] == base
+    check restored["ocdev-restored"]["config"]["volatile.uuid"] != base["config"]["volatile.uuid"]
+    var devices = expectedProxies(ssh)
+    devices["data"] = unrelated["data"]
+    check restored["ocdev-restored"]["expanded_devices"] == devices
+
+  test "export failures preserve the source and never delete unverified copies":
+    createDir(s.home / ".ocdev")
+    writeFile(s.home / ".ocdev/ports", "base:2200\n")
+    let archive = s.home / "archive"
+    let original = readJson(f.state)
+    for status in ["Running", "Stopped"]:
+      original["ocdev-base"]["status"] = %status
+      for scenario in ["collision", "unmarked", "missing-uuid", "running", "incomplete", "query-failed",
+                       "inherited", "remove-failed", "ignored", "replaced", "partial",
+                       "replaced-after-export", "cleanup-failed", "delete-ignored", "empty", "output-race"]:
+        checkpoint(status & " " & scenario)
+        writeJson(f.state, original)
+        writeFile(s.home / "export-case", scenario)
+        let before = f.calls().len
+        let r = s.run(binary, @["export", "--name=base", "--output=" & archive] &
+          (if status == "Running": @["--json"] else: @[]))
+        check r.code != 0
+        check "private-sentinel" notin r.output & r.error
+        check s.home notin r.error
+        if status == "Running": check parseJson(r.error)["error"]["code"].getStr == "recipe.export.failed"
+        let calls = f.calls()[before .. ^1]
+        let tmp = checkExportTrace(calls, "ocdev-base")
+        require tmp.len > 0
+        if scenario in ["incomplete", "inherited", "remove-failed", "ignored", "replaced"]:
+          for call in calls: check call[0].getStr != "export"
+        let after = readJson(f.state)
+        check after["ocdev-base"] == original["ocdev-base"]
+        check readFile(s.home / ".ocdev/ports") == "base:2200\n"
+        if scenario in ["collision", "unmarked", "missing-uuid", "running", "replaced",
+                        "replaced-after-export", "query-failed"]:
+          check after.hasKey(tmp)
+          for call in calls:
+            check call[0].getStr != "delete"
+            if scenario in ["collision", "unmarked", "missing-uuid", "running", "query-failed"]:
+              check call[0].getStr notin ["config", "export"]
+        elif scenario in ["cleanup-failed", "delete-ignored"]: check after.hasKey(tmp)
+        else: check after == original
+        if scenario == "output-race":
+          check readFile(archive) == "other writer"
+          removeFile(archive)
+        else: check not pathExists(archive)
+        for path in walkDirs(s.home / ".ocdev-export-*"): check false
+
+  test "existing archive and dangling symlink are never overwritten":
+    let archive = s.home / "archive"
+    writeFile(archive, "keep me")
+    discard f.cli(@["export", "base", "--output", archive], ok = false)
+    check readFile(archive) == "keep me"
+    let dest = s.home / "absent"
+    createSymlink(dest, s.home / "link")
+    discard f.cli(@["export", "base", "--output", s.home / "link"], ok = false)
+    check symlinkExists(s.home / "link") and not fileExists(dest)
+    for call in f.calls(): check call[0].getStr in ["info", "list"]
 
   test "only snapshot clones query snapshots and each copy uses the selected source":
     createDir(s.home / ".ocdev")

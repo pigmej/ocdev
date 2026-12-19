@@ -37,6 +37,7 @@ proc main() =
   log.close()
   template save() = writeFile(root / "backend.json", $state)
   let live = getEnv("FAKE_LIVE")
+  let exportCase = if fileExists(root / "export-case"): readFile(root / "export-case") else: ""
   case a[0]
   of "remote":
     doAssert a[1] == "get-default"
@@ -95,6 +96,11 @@ proc main() =
       var disks = newJObject()
       if live == "host-disk": disks["host-data"] = %*{"type": "disk", "path": "/data", "source": "/host"}
       echo %*{"name": "ready", "config": {"volatile.uuid": "base-uuid"}, "expanded_devices": disks}
+    elif a[1].startsWith("/1.0/instances/tmp-ocdev-"):
+      let name = a[1].split('/')[^1]
+      if exportCase == "query-failed": quit("private-sentinel", 1)
+      if not state.hasKey(name): quit(1)
+      echo state[name]
     elif "/storage-pools/" in a[1]: echo %*{"driver": "btrfs"}
     else: echo %*{"expanded_devices": {"root": {"pool": "fixture"}}}
   of "launch":
@@ -111,7 +117,7 @@ proc main() =
     if live == "missing-uuid": state[a[2]]["config"].delete("volatile.uuid")
     save()
   of "copy":
-    if live == "collision":
+    if live == "collision" or exportCase == "collision":
       state[a[2]] = %*{"name": a[2], "status": "Running",
         "config": {"volatile.uuid": "another-owner"}, "expanded_devices": {}}
       save()
@@ -125,6 +131,19 @@ proc main() =
     item["name"] = %a[2]
     item["status"] = %"Stopped"
     item["config"] = %*{"volatile.uuid": a[2] & "-uuid"}
+    if a[2].startsWith("tmp-ocdev-"):
+      doAssert a[3 .. 6] == @["--instance-only", "--config", "boot.autostart=false", "--config"]
+      doAssert a[7].startsWith("user.ocdev.export=")
+      item["config"]["user.ocdev.export"] = %a[7].split('=')[1]
+      if item.hasKey("snapshots"): item.delete("snapshots")
+      item["devices"] = item["expanded_devices"].copy()
+      case exportCase
+      of "unmarked": item["config"].delete("user.ocdev.export")
+      of "missing-uuid": item["config"].delete("volatile.uuid")
+      of "running": item["status"] = %"Running"
+      of "inherited": item["devices"].delete("ssh-proxy")
+      of "incomplete": item.delete("expanded_devices")
+      else: discard
     state[a[2]] = item
     save()
     echo "private-sentinel"
@@ -134,12 +153,17 @@ proc main() =
     state[a[1]]["status"] = %(if a[0] == "start": "Running" else: "Stopped")
     save()
   of "delete":
-    if live == "delete-failed": quit(1)
+    if live == "delete-failed" or exportCase == "cleanup-failed": quit(1)
+    if exportCase == "delete-ignored": return
     state.delete(a[^1]) # Supports both delete NAME and delete --force NAME.
     save()
     if getEnv("WAIT_ABSENCE") == "1": writeFile(root / "cleanup-deleted", "ready")
   of "config":
-    if a[1] == "unset": return
+    if a[1] == "unset":
+      if a[2].startsWith("tmp-ocdev-"):
+        state[a[2]]["config"].delete(a[3])
+        save()
+      return
     doAssert a[1] == "device"
     let devices = state[a[3]]["expanded_devices"]
     case a[2]
@@ -150,7 +174,12 @@ proc main() =
       if devices.hasKey(a[4]) and devices[a[4]].hasKey(a[5]): echo devices[a[4]][a[5]].getStr
       else: echo ""
     of "remove":
-      devices.delete(a[4])
+      if exportCase == "remove-failed": quit("private-sentinel", 7)
+      if exportCase != "ignored":
+        devices.delete(a[4])
+        if state[a[3]].hasKey("devices"): state[a[3]]["devices"].delete(a[4])
+      if exportCase == "replaced":
+        state[a[3]]["config"]["volatile.uuid"] = %"another-owner"
       save()
     of "add":
       if fileExists(root / "fail-first-proxy") and a[4] == "ssh-proxy":
@@ -182,9 +211,19 @@ proc main() =
     else: echo "task-output"
   of "file": doAssert a[1] == "push"
   of "export":
+    doAssert a[3] == "--instance-only"
+    doAssert not state[a[1]].hasKey("snapshots")
+    doAssert not state[a[1]]["config"].hasKey("user.ocdev.export")
     let devices = state[a[1]]["expanded_devices"]
     writeFile(root / "export-devices.json", $devices)
-    if fileExists(root / "fail-export"): quit(7)
+    if exportCase == "partial":
+      writeFile(a[2], "unfinished")
+      quit("private-sentinel", 7)
+    if exportCase == "replaced-after-export":
+      state[a[1]]["config"]["volatile.uuid"] = %"another-owner"
+      save()
+    if exportCase == "output-race": writeFile(root / "archive", "other writer")
+    if exportCase == "empty": return
     writeFile(a[2], $devices)
   of "import":
     let devices = parseFile(a[1])
