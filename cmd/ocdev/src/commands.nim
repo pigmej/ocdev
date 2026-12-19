@@ -704,22 +704,22 @@ proc cmdPorts*(): int =
       if port != 0: result.add((parts[0], port))
   if rows.len == 0: return ord(ecSuccess)
 
-  let statuses = try:
-    queryStatuses().byName
+  var statuses: Table[string, string]
+  try:
+    statuses = queryStatuses().byName
   except IOError:
-    # Historically a failed lookup displayed DELETED in the human table.
-    initTable[string, string]()
+    error("Could not read instance status from Incus. Showing local reservations only.")
+    result = ord(ecError)
   for (name, port) in rows:
     let fullName = ContainerPrefix & name
     let status =
-      if not statuses.hasKey(fullName): "DELETED"
+      if result != ord(ecSuccess): "UNKNOWN"
+      elif not statuses.hasKey(fullName): "DELETED"
       elif statuses[fullName].toUpperAscii() == "RUNNING": "RUNNING"
       else: "STOPPED"
     let serviceBase = getServicePortBase(port)
     let services = fmt"{serviceBase}-{serviceBase + ServicePortsCount - 1}"
     echo name.alignLeft(20) & " " & ($port).alignLeft(8) & " " & services.alignLeft(15) & " " & status
-
-  result = ord(ecSuccess)
 
 proc cmdBind*(name: string, port = "", list = false): int =
   ## Bind a container port to the host, or list current bindings

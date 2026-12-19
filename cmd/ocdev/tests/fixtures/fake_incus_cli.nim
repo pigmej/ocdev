@@ -41,6 +41,9 @@ proc main() =
     doAssert a[1] == "get-current"
     echo "ocdev-test-cli"
   of "list":
+    if getEnv("BAD_METADATA") == "empty-name":
+      echo %*[{"name": "", "status": "Running"}]
+      return
     if getEnv("BAD_METADATA") == "invalid":
       echo %*[{"name": "private-sentinel", "status": 7}]
       return

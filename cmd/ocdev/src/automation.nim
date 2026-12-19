@@ -38,8 +38,8 @@ proc queryInstances*(): JsonNode =
     result = parseJson(raw)
     if result.kind != JArray: raise newException(ValueError, "invalid")
     for item in result:
-      if item.kind != JObject or not item.hasKey("name") or item["name"].kind != JString or
-          not item.hasKey("status") or item["status"].kind != JString:
+      if item.kind != JObject or item{"name"}.getStr.strip.len == 0 or
+          item{"status"}.getStr.strip.len == 0:
         raise newException(ValueError, "invalid")
   except CatchableError:
     raise newException(IOError, "incus.invalid_metadata")

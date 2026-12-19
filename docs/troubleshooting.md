@@ -32,7 +32,8 @@ report=$(ocdev doctor --json) && printf '%s\n' "$report" | jq -e '.ok == true'
 | `incus.connection` succeeds | `instance_count` includes other instances visible in the selected project. |
 | `ports.allocations` fails | Compare `missing_instances` with `incus list` for the selected remote and project. A local port reservation can outlast an instance. |
 | `incus.metadata_and_ports` fails | Run `incus list` and `ocdev ports --json` separately. This helps distinguish an Incus error from an invalid local record. |
-| Every row says `DELETED` | If an Incus query fails, the table can show this result. Read the JSON output before you act. |
+| `ports` shows `UNKNOWN` | The lookup failed or returned invalid data. Check `incus list` and retry. The displayed ports come from local reservations. |
+| `ports` shows `DELETED` | The selected Incus project did not list this instance. Verify the remote, project and account before you change the reservation. |
 
 Do not delete an instance or release a port based on this table alone.
 If you use a different remote, project or host account, an existing

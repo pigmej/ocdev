@@ -64,9 +64,13 @@ proc execute*(args: seq[string]; input = ""; timeoutMs = 30000;
       if sent == input.len and not inputClosed:
         p.inputStream.close()
         inputClosed = true
+    # A client can write its reply and exit between a nonblocking read and
+    # the process check. Only finish after draining *after* observing exit.
+    let exited = not stillRunning(p)
     var drained = false
     while true:
       let n = posix.read(outf, addr buf[0], buf.len)
+      if n < 0 and errno == EINTR: continue
       if n <= 0:
         drained = true
         break
@@ -75,9 +79,10 @@ proc execute*(args: seq[string]; input = ""; timeoutMs = 30000;
       if keep < n: result.truncated = true
       if (getMonoTime() - started).inMilliseconds > timeoutMs or
           (cancelled != nil and cancelled()): break
-    if not stillRunning(p) and drained:
+    if exited and drained:
       result.code = waitUninterrupted(p)
       break
+    if not exited and not stillRunning(p): continue
     if (getMonoTime() - started).inMilliseconds > timeoutMs:
       result.code = 124
       break

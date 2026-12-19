@@ -23,9 +23,10 @@ command. To see the syntax for your version, run `ocdev --help`,
 | `ocdev bindings` | The extra ports that you assigned with `bind` or `rebind`. |
 | `ocdev doctor --json` | Whether ocdev can reach Incus and which port reservations refer to missing instances. |
 
-The local list of port reservations can differ from the list of instances
-in Incus. If an Incus query fails, the `ports` table can show `DELETED` for
-an instance that still exists. Before you change anything, run the
+The `ports` table shows `DELETED` when a valid Incus listing omits an
+environment that still has a local reservation. If the lookup fails, the
+table keeps the reserved ports, shows `UNKNOWN` and exits with status 1.
+Before you change anything, run the
 [read-only commands](troubleshooting.md#check-the-target-first).
 
 ## Connect to an environment

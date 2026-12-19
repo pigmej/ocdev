@@ -89,7 +89,8 @@ proc deviceChanges(calls: seq[JsonNode], instance: string): seq[string] =
 
 const PortsHeader = "NAME                 SSH      SERVICES        STATUS\n"
 
-proc statusCommand(f: Fixture, args: seq[string], listings = 1, errorCode = ""): string =
+proc statusCommand(f: Fixture, args: seq[string], listings = 1, errorCode = "",
+                   unavailable = false): string =
   let path = f.sandbox.home / ".ocdev/ports"
   let exists = fileExists(path)
   let contents = if exists: readFile(path) else: ""
@@ -102,7 +103,10 @@ proc statusCommand(f: Fixture, args: seq[string], listings = 1, errorCode = ""):
   for call in calls: check call == %*["list", "--format=json"]
   check fileExists(path) == exists
   if exists: check readFile(path) == contents
-  if errorCode.len > 0:
+  if unavailable:
+    check r.code == 1
+    check r.error.strip == "[ERROR] Could not read instance status from Incus. Showing local reservations only."
+  elif errorCode.len > 0:
     check r.code != 0
     check r.output == ""
     check parseJson(r.error)["error"]["code"].getStr == errorCode
@@ -710,11 +714,12 @@ suite "Compiled CLI recipes":
   test "query failures and invalid metadata are sanitized and never retried per row":
     createDir(s.home / ".ocdev")
     writeFile(s.home / ".ocdev/ports", "base:2200\nother:2210\n")
-    for (mode, code) in [("failed", "incus.query_failed"), ("invalid", "incus.invalid_metadata")]:
+    for (mode, code) in [("failed", "incus.query_failed"), ("invalid", "incus.invalid_metadata"),
+                         ("empty-name", "incus.invalid_metadata")]:
       s.env["BAD_METADATA"] = mode
-      check f.statusCommand(@["ports"]) == PortsHeader &
-        "base                 2200     2300-2309       DELETED\n" &
-        "other                2210     2310-2319       DELETED\n"
+      check f.statusCommand(@["ports"], unavailable = true) == PortsHeader &
+        "base                 2200     2300-2309       UNKNOWN\n" &
+        "other                2210     2310-2319       UNKNOWN\n"
       discard f.statusCommand(@["ports", "--json"], errorCode = code)
       f.checkFailedDoctor()
 
