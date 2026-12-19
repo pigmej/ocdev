@@ -1,37 +1,49 @@
-# Raycast Script Commands for ocdev
+# Manage ocdev ports from Raycast
 
-Manage ocdev container port bindings from [Raycast](https://raycast.com) on your Mac via SSH.
+Use [Raycast](https://www.raycast.com/) on your Mac to run
+[ocdev binding commands](../docs/commands.md#reach-an-app-from-the-host)
+over SSH. A binding opens a port on the **Incus host**. To reach it from
+your Mac, use the host's address and a network allowed by its firewall.
 
-## Setup
+## Set up the scripts
 
-1. Edit `_ocdev-config.sh` and set `SSH_HOST` to your `~/.ssh/config` alias for the Incus server
-2. Run `./_update-containers.sh` to populate the container dropdown from the live server
-3. In Raycast: Preferences > Extensions > `+` > Add Script Directory > select this folder
+1. On the Incus host, install [ocdev](../README.md#installation) at
+   `~/.local/bin/ocdev` for the account that manages your environments.
+2. On your Mac, set `SSH_HOST` in [`_ocdev-config.sh`](_ocdev-config.sh) to
+   the server alias from your `~/.ssh/config`. If the remote binary lives
+   elsewhere, adjust `OCDEV_REMOTE_BIN`. Keep `$HOME` in single quotes so
+   the remote shell expands it.
+3. From the `raycast/` directory on your Mac, check that key-based SSH works
+   without a password prompt and that the list shows the expected server's
+   environments. Then populate the dropdowns.
 
-## Commands
+   ```sh
+   ./ocdev-list-containers.sh
+   ./_update-containers.sh
+   ```
 
-| Command | Description |
-|---------|-------------|
-| **List Containers** | Show all ocdev containers with status and SSH port |
-| **List Bindings** | Show all dynamic port bindings across containers |
-| **Bind Port** | Add a new port binding (supports `5173` or `3000:8080` syntax) |
-| **Unbind Port** | Remove a port binding |
-| **Rebind Port** | Move a port binding to a different container |
-| **Rebind 5173** | Quick-action: rebind port 5173 to a selected container |
-| **Rebind 19432** | Quick-action: rebind port 19432 to a selected container |
+4. In Raycast settings, open **Extensions**, select **+** and choose
+   **Add Script Directory**. Select this `raycast/` directory.
 
-## Updating container list
+## Choose a command
 
-Container names are stored as static dropdown data in each script (Raycast limitation).
-After creating or deleting containers, run:
+| Raycast command | Result |
+| --- | --- |
+| **List Containers** | Shows names, status and SSH ports on the server. |
+| **List Bindings** | Shows which environment owns each dynamic host port. |
+| **Bind Port** | `3000:8080` forwards host port 8080 to guest port 3000. `5173` uses the same port on both sides. |
+| **Unbind Port** | Removes a binding by **host** port, such as `8080`. |
+| **Rebind Port** | Moves a host port to the selected environment. Uses the same input format as **Bind Port**. |
+| **Rebind 5173** and **Rebind 19432** | Move the specified port, using the same port inside the guest. |
 
-```
-./_update-containers.sh
-```
+Check **List Bindings** before rebinding. The previous owner loses the
+mapping first. If the new binding fails, [check both environments](../docs/troubleshooting.md#binding-failed)
+before trying again.
 
-This SSHs to the server, fetches current containers, and rewrites the dropdown metadata in all scripts.
+## Refresh the dropdowns
 
-## Requirements
-
-- SSH key-based auth to the server (scripts use `BatchMode=yes`)
-- `ocdev` installed at `~/.local/bin/ocdev` on the server
+Container names are static in Raycast. Run `./_update-containers.sh` again
+after creating or deleting environments or switching servers. It reads
+`ocdev list` over SSH and rewrites dropdown metadata in the local scripts.
+If the server returns no names, the script exits without updating them.
+Keep your SSH alias and generated container names out of public commits.
