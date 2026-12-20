@@ -8,7 +8,7 @@ const
   Version* {.strdefine.} = "dev"
   ContainerPrefix* = "ocdev-"
   ProfileName* = "ocdev"
-  BaseImage* = "images:ubuntu/25.10"
+  BaseImage* = "images:ubuntu/26.04"
   SshPortStart* = 2200
   ServicePortStart* = 2300
   PortsPerVm* = 10

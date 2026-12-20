@@ -1,7 +1,8 @@
 ## Command implementations for ocdev
 import std/[os, osproc, strutils, strformat, posix, json, tempfiles, tables]
-import config, output, container, ports, devices, profile, provision, postinstall
-from automation import queryStatuses
+import config, output, container, ports, devices, profile, provision, postinstall, archive_export
+import port_move
+from automation import queryInventory, captureLegacy
 
 const
   MinPort = 1
@@ -63,21 +64,6 @@ func resolveCreateSource*(fromSnapshot, `from`: string, fresh: bool,
   if fromSnapshot.len > 0:
     raise newException(ValueError, "Invalid snapshot format. Use container/snapshot (e.g., mycontainer/initial)")
   LiveClone(container: parts[0])
-
-proc findPortBinding(hostPort: int): string =
-  ## Find which container (if any) has a specific host port dynamically bound.
-  ## Returns full container name (with prefix) or empty string if not found.
-  let (output, exitCode) = execCmdEx("incus list --format csv -c n")
-  if exitCode != 0:
-    return ""
-  let deviceName = fmt"dyn-{hostPort}"
-  for line in output.strip().splitLines():
-    let containerName = line.strip()
-    if not containerName.startsWith(ContainerPrefix):
-      continue
-    if deviceExists(containerName, deviceName):
-      return containerName
-  return ""
 
 # --- Fast clone storage helper ---
 
@@ -197,13 +183,7 @@ proc allocatePortSafe(name: string): tuple[port: int, err: string] =
         if device.kind != JObject: return (0, "Invalid instance device")
         if device.getOrDefault("type").getStr() != "proxy": continue
         let listen = device.getOrDefault("listen").getStr()
-        if not listen.startsWith("tcp:"): continue
-        for part in listen.split(':')[^1].split(','):
-          let limits = part.split('-')
-          let first = parseInt(limits[0])
-          let last = if limits.len == 2: parseInt(limits[1]) else: first
-          if limits.len > 2 or first < 1 or last > 65535 or last < first:
-            return (0, "Invalid proxy port metadata")
+        for (first, last) in tcpPortRanges(listen):
           for port in first .. last: blocked.add(port)
     return (reservePort(name, blocked), "")
   except CatchableError:
@@ -704,22 +684,22 @@ proc cmdPorts*(): int =
       if port != 0: result.add((parts[0], port))
   if rows.len == 0: return ord(ecSuccess)
 
-  let statuses = try:
-    queryStatuses().byName
+  var instances: Table[string, JsonNode]
+  try:
+    instances = queryInventory()
   except IOError:
-    # Historically a failed lookup displayed DELETED in the human table.
-    initTable[string, string]()
+    error("Could not read instance status from Incus. Showing local reservations only.")
+    result = ord(ecError)
   for (name, port) in rows:
     let fullName = ContainerPrefix & name
     let status =
-      if not statuses.hasKey(fullName): "DELETED"
-      elif statuses[fullName].toUpperAscii() == "RUNNING": "RUNNING"
+      if result != ord(ecSuccess): "UNKNOWN"
+      elif not instances.hasKey(fullName): "DELETED"
+      elif instances[fullName]["status"].getStr.toUpperAscii() == "RUNNING": "RUNNING"
       else: "STOPPED"
     let serviceBase = getServicePortBase(port)
     let services = fmt"{serviceBase}-{serviceBase + ServicePortsCount - 1}"
     echo name.alignLeft(20) & " " & ($port).alignLeft(8) & " " & services.alignLeft(15) & " " & status
-
-  result = ord(ecSuccess)
 
 proc cmdBind*(name: string, port = "", list = false): int =
   ## Bind a container port to the host, or list current bindings
@@ -818,153 +798,37 @@ proc cmdUnbind*(name: string, port: int): int =
   success(fmt"Unbound port {port}")
   result = ord(ecSuccess)
 
-proc rebindPort(name, port, pinnedOwner: string; discoverOwner: bool): int =
-  ## Rebind a port to a different container, unbinding from the current owner first
-  ##
-  ## A failure adding the new binding can leave the host port unbound.
-  ##
-  ## Examples:
-  ##   ocdev rebind --name=myvm --port=5173
-  ##   ocdev rebind --name=myvm --port=3000:8080
-
-  let prereq = checkPrerequisites()
-  if prereq != 0:
-    return prereq
-
-  # Validate name before using in shell commands
-  let (nameValid, nameMsg) = validateName(name)
-  if not nameValid:
-    error("Invalid name: " & nameMsg)
-    return ord(ecError)
-
-  if not containerExists(name):
-    error(fmt"Container '{name}' not found")
-    return ord(ecNotFound)
-
-  let (containerPort, hostPort, valid, errMsg) = parsePortArg(port)
-  if not valid:
-    error(errMsg)
-    return ord(ecError)
-
-  let targetContainerName = ContainerPrefix & name
-  let deviceName = fmt"dyn-{hostPort}"
-
-  # Check if already bound to the target container
-  if deviceExists(targetContainerName, deviceName):
-    info(fmt"Port {hostPort} is already bound to '{name}'")
-    return ord(ecSuccess)
-
-  # Find which container currently has this port bound
-  # Guarded callers supply the owner they locked and revalidated. Do not
-  # rediscover another owner here and mutate it without holding its lock.
-  let currentOwner = if discoverOwner: findPortBinding(hostPort) else: pinnedOwner
-
-  if currentOwner.len > 0:
-    # Unbind from current owner
-    let shortName = currentOwner[ContainerPrefix.len..^1]
-    info(fmt"Unbinding port {hostPort} from '{shortName}'")
-    let unbindCode = execCmd(fmt"incus config device remove {currentOwner} {deviceName}")
-    if unbindCode != 0:
-      error(fmt"Failed to unbind port {hostPort} from '{shortName}'")
-      return ord(ecError)
-
-  # Bind to target container
-  # NOTE: Listens on 0.0.0.0 (all interfaces) to match cmdBind behavior.
-  # If the host is exposed to untrusted networks, consider restricting to 127.0.0.1.
-  let exitCode = execCmd(fmt"incus config device add {targetContainerName} {deviceName} proxy " &
-                         fmt"listen=tcp:0.0.0.0:{hostPort} connect=tcp:127.0.0.1:{containerPort} bind=host")
-  if exitCode != 0:
-    error(fmt"Failed to bind port {hostPort} to '{name}'")
-    return ord(ecError)
-
-  if currentOwner.len > 0:
-    let shortName = currentOwner[ContainerPrefix.len..^1]
-    if containerPort == hostPort:
-      success(fmt"Rebound port {hostPort} from '{shortName}' to '{name}'")
-    else:
-      success(fmt"Rebound host:{hostPort} -> container:{containerPort} from '{shortName}' to '{name}'")
-  else:
-    if containerPort == hostPort:
-      success(fmt"Bound port {hostPort} to '{name}'")
-    else:
-      success(fmt"Bound host:{hostPort} -> container:{containerPort} to '{name}'")
-
-  result = ord(ecSuccess)
+proc rebindCommand*(name, port: string, jsonMode: bool): JsonNode =
+  let parsed = parsePortArg(port)
+  if not parsed.valid: raise newException(ValueError, "port.invalid")
+  let code = if jsonMode: captureLegacy(proc(): int = checkPrerequisites(initialize = false))
+             else: checkPrerequisites(initialize = false)
+  if code != 0:
+    raise newException(IOError, "incus.prerequisites")
+  movePort(name, parsed.hostPort, parsed.containerPort, jsonMode)
 
 proc cmdRebind*(name: string, port: string): int =
-  ## Move a host-port binding to another container.
-  rebindPort(name, port, "", discoverOwner = true)
-
-proc cmdRebindFrom*(name, port, owner: string): int =
-  ## Internal adapter: caller holds endpoint locks and has revalidated owner.
-  if owner.len > 0 and
-      (not owner.startsWith(ContainerPrefix) or not validateName(owner[ContainerPrefix.len .. ^1]).valid):
+  ## Move a dynamic host port and recover the original proxy on failure.
+  try: discard rebindCommand(name, port, false)
+  except CatchableError as e:
+    error(e.msg)
     return ord(ecError)
-  rebindPort(name, port, owner, discoverOwner = false)
 
 proc cmdExport*(name: string, output = ""): int =
-  ## Export a container as a portable tarball
-  ##
-  ## Uses 'incus export --instance-only' to omit snapshots. Known mounts
-  ## and standard proxies are temporarily detached. Check the devices
-  ## after export even on success because restoration can fail separately.
-  ##
-  ## Exporting a running container can interrupt access and capture
-  ## inconsistent filesystem state.
-  ##
-  ## Examples:
-  ##   ocdev export --name=myvm
-  ##   ocdev export --name=myvm --output=./myvm.tar.gz
-
-  let prereq = checkPrerequisites()
-  if prereq != 0:
-    return prereq
-
-  # Validate name
+  ## Export a stopped copy without snapshots or standard host devices.
+  let prereq = checkPrerequisites(initialize = false)
+  if prereq != 0: return prereq
   let (valid, msg) = validateName(name)
   if not valid:
     error("Invalid name: " & msg)
     return ord(ecError)
-
   if not containerExists(name):
     error(fmt"Container '{name}' not found")
     return ord(ecNotFound)
-
-  if containerRunning(name):
-    warn("Container is running. Export will proceed but filesystem may not be fully consistent.")
-
-  let containerName = ContainerPrefix & name
-
-  # Determine output path
-  let outputPath = if output.len > 0: output
-                   else: getCurrentDir() / fmt"{name}.tar.gz"
-
-  # Temporarily remove host-specific devices (disk mounts, proxy ports)
-  # so the backup doesn't contain paths/ports tied to this host.
-  # We'll restore them after export.
-  info("Stripping host-specific devices before export...")
-  removeArchiveDevices(containerName, diskDeviceNames() & standardProxyNames())
-
-  # Export container (full backup including rootfs, without host-specific devices)
-  info(fmt"Exporting container '{name}'...")
-  let exitCode = execCmd(fmt"incus export {containerName} {quoteShell(outputPath)} --instance-only")
-
-  # Restore devices regardless of export result
-  info("Restoring host-specific devices...")
-  let port = getPort(name)
-  if port > 0:
-    if addProxyDevices(containerName, port) != 0:
-      warn("Failed to restore some proxy devices")
-  if addDiskMounts(containerName) != 0:
-    warn("Failed to restore some disk mounts")
-
-  if exitCode != 0:
-    error("Failed to export container")
-    return ord(ecError)
-
+  let outputPath = if output.len > 0: output else: getCurrentDir() / fmt"{name}.tar.gz"
+  if not exportArchive(ContainerPrefix & name, outputPath): return ord(ecError)
   success(fmt"Exported '{name}' to {outputPath}")
   info("Transfer this file to another server and use 'ocdev import' to restore.")
-  result = ord(ecSuccess)
 
 proc cmdImport*(name: string, file: string): int =
   ## Import a container from an exported tarball

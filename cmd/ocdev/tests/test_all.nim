@@ -121,8 +121,8 @@ suite "Global create configuration":
     check not fileExists(path)
     writeFile(path, "{}")
     check loadCreateConfig(path) == (BaseImage, "")
-    writeFile(path, """{"base_image":"images:ubuntu/26.04", "default_base_source":"custom-base/stable"}""")
-    check loadCreateConfig(path) == ("images:ubuntu/26.04", "custom-base/stable")
+    writeFile(path, """{"base_image":"images:ubuntu/24.04", "default_base_source":"custom-base/stable"}""")
+    check loadCreateConfig(path) == ("images:ubuntu/24.04", "custom-base/stable")
     writeFile(path, """{"default_base_source":""}""")
     check loadCreateConfig(path) == (BaseImage, "")
     for invalid in ["not json", "[]", "null", "{\"base_image\":42}",

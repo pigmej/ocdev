@@ -21,11 +21,12 @@ command. To see the syntax for your version, run `ocdev --help`,
 | `ocdev inspect demo --json` | You see the instance ID (UUID). For a recipe environment, you also see the setup status and whether the UUID matches the saved one. |
 | `ocdev ports` | The SSH and service ports that ocdev reserved locally, even for instances that no longer exist. |
 | `ocdev bindings` | The extra ports that you assigned with `bind` or `rebind`. |
-| `ocdev doctor --json` | Whether ocdev can reach Incus and which port reservations refer to missing instances. |
+| `ocdev doctor --json` | Check Incus access, reservations, standard proxies and known mounts without changing them. |
 
-The local list of port reservations can differ from the list of instances
-in Incus. If an Incus query fails, the `ports` table can show `DELETED` for
-an instance that still exists. Before you change anything, run the
+The `ports` table shows `DELETED` when a valid Incus listing omits an
+environment that still has a local reservation. If the lookup fails, the
+table keeps the reserved ports, shows `UNKNOWN` and exits with status 1.
+Before you change anything, run the
 [read-only commands](troubleshooting.md#check-the-target-first).
 
 ## Connect to an environment
@@ -136,13 +137,13 @@ new snapshot, run `incus snapshot create ocdev-base ready`.
 ### User defaults
 
 The file `~/.ocdev/config.json` accepts two optional strings. To change the
-image for fresh environments, first run `incus image info images:ubuntu/26.04`.
+image for fresh environments, first run `incus image info images:ubuntu/24.04`.
 If that alias is available, set `base_image` as shown below. Keep any other
 values in your configuration.
 
 ```json
 {
-  "base_image": "images:ubuntu/26.04"
+  "base_image": "images:ubuntu/24.04"
 }
 ```
 
@@ -154,7 +155,8 @@ To clone an existing snapshot by default, add a second field such as
 2. `--fresh` selects `base_image`. Combining it with a source flag is an error.
    `--fresh=false` leaves the normal selection rules in effect.
 3. Otherwise a nonempty `default_base_source` selects a clone. An empty or
-   omitted value selects the image. The built-in image is `images:ubuntu/25.10`.
+   omitted value selects the image. The built-in image is `images:ubuntu/26.04`
+   (Ubuntu 26.04 LTS). This default leaves existing environments unchanged.
 
 Make sure that the image exists on your remote and supports Ubuntu-style
 setup. If ocdev cannot read the configuration or finds an invalid value,
@@ -233,12 +235,16 @@ On the Incus host, open `http://localhost:8080` to reach the app.
 To remove the mapping, give `unbind` only the host port, as in
 `ocdev unbind --name=demo --port=8080`.
 
-If you want to move a binding, plan for a possible interruption.
-ocdev removes the old binding first. If it cannot add the new one, the
-port can remain unbound. To move this binding to another environment,
-run `ocdev rebind --name=other --port=3000:8080`. If the move fails,
-[inspect both environments](troubleshooting.md#binding-failed) before you
-try again.
+To move the binding, run `ocdev rebind --name=other --port=3000:8080`.
+You can also change the guest port on the same environment. An exact match
+leaves the proxy alone. A move can briefly interrupt connections while
+ocdev removes the old proxy and adds the new one.
+
+ocdev checks both instance IDs and the complete original proxy. If the
+move fails, it tries to restore the original settings while the old owner
+still matches and the host port is free. A failed move returns a nonzero
+exit status even if recovery succeeds. Read the
+[recovery result](troubleshooting.md#binding-failed) before you retry.
 
 ## Stop, start or delete
 
@@ -262,18 +268,22 @@ mounts and to external services can survive deletion.
 
 ## Export and import
 
-> [!WARNING]
-> Do not export an environment that needs uninterrupted access. During
-> export, ocdev temporarily detaches known host mounts and standard
-> proxies. It can fail to restore them even after it writes the archive.
-> See [export recovery](troubleshooting.md#after-an-export).
+Choose an unused path and run
+`ocdev export --name=demo --output=./demo.tar.gz`. The default path is
+`./demo.tar.gz`. Allow space for both a temporary Incus copy and the
+archive. On a pool without copy-on-write, the copy can be as large as
+the source.
 
-If you can take the environment out of service, record its devices and
-bindings first. Choose an unused output path. To export the environment,
-run `ocdev export --name=demo --output=./demo.tar.gz`. The default path is
-`./demo.tar.gz`. ocdev uses the Incus flag `--instance-only` to omit snapshots.
-Keep the archive private because it can still contain custom devices and
-dynamic proxies.
+ocdev copies the instance without its snapshots and leaves the source's
+devices attached. It removes the standard host mounts and proxies from the
+stopped copy, verifies the result, then exports the copy. The archive has
+the copy's identity and automatic startup disabled. Keep it private.
+Custom devices and dynamic proxies can still contain host details.
+
+A running guest can change files as Incus copies them. For databases and
+other applications that need a consistent backup, use their backup tools
+first. See [export recovery](troubleshooting.md#after-an-export) if the
+copy, verification or cleanup fails.
 
 To import a trusted archive, choose a new environment name. For example,
 run `ocdev import --name=restored --file=./demo.tar.gz`. ocdev assigns

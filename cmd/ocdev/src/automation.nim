@@ -1,6 +1,6 @@
 ## Public, secret-minimizing CLI projections and legacy output isolation.
-import std/[os, osproc, json, strutils, posix, tables]
-import config, ports, container
+import std/[os, osproc, json, strutils, posix, tables, sets]
+import config, ports, container, devices
 
 proc captureLegacy*(body: proc(): int {.closure.}): int =
   ## Reuse lifecycle procedures directly. Child output must never corrupt JSON.
@@ -38,8 +38,8 @@ proc queryInstances*(): JsonNode =
     result = parseJson(raw)
     if result.kind != JArray: raise newException(ValueError, "invalid")
     for item in result:
-      if item.kind != JObject or not item.hasKey("name") or item["name"].kind != JString or
-          not item.hasKey("status") or item["status"].kind != JString:
+      if item.kind != JObject or item{"name"}.getStr.strip.len == 0 or
+          item{"status"}.getStr.strip.len == 0:
         raise newException(ValueError, "invalid")
   except CatchableError:
     raise newException(IOError, "incus.invalid_metadata")
@@ -67,14 +67,14 @@ proc plainInspect*(name: string): JsonNode =
       return
   raise newException(ValueError, "environment.not_found")
 
-proc queryStatuses*(): tuple[byName: Table[string, string], count: int] =
-  ## One validated listing per invocation, including unmanaged instances.
-  let instances = queryInstances()
-  result.count = instances.len
-  for item in instances:
-    result.byName[item["name"].getStr()] = item["status"].getStr()
+proc queryInventory*(): Table[string, JsonNode] =
+  ## Keep the original rows for doctor without another round trip to Incus.
+  for item in queryInstances():
+    let name = item["name"].getStr
+    if result.hasKey(name): raise newException(IOError, "incus.invalid_metadata")
+    result[name] = item
 
-proc portRows(statuses: Table[string, string]): JsonNode =
+proc portRows(instances: Table[string, JsonNode]): JsonNode =
   result = newJArray()
   if not fileExists(PortsFile): return
   for line in readFile(PortsFile).splitLines():
@@ -85,15 +85,16 @@ proc portRows(statuses: Table[string, string]): JsonNode =
     try: port = parseInt(parts[1])
     except ValueError: raise newException(ValueError, "ports.invalid_state")
     requireName(parts[0])
-    if port < 1 or getServicePortBase(port) + ServicePortsCount - 1 > 65535:
+    if port notin 1..65535 or not isPortBlockAvailable(port, @[]):
       raise newException(ValueError, "ports.invalid_state")
-    let status = statuses.getOrDefault(ContainerPrefix & parts[0], "Missing")
+    let instance = instances.getOrDefault(ContainerPrefix & parts[0])
+    let status = if instance.isNil: "Missing" else: instance["status"].getStr
     result.add(%*{"name": parts[0], "ssh_port": port,
       "service_start": getServicePortBase(port),
       "service_end": getServicePortBase(port) + ServicePortsCount - 1, "status": status})
 
 proc portRows*(): JsonNode =
-  portRows(queryStatuses().byName)
+  portRows(queryInventory())
 
 proc bindingRows*(name = ""): JsonNode =
   if name.len > 0: requireName(name)
@@ -126,6 +127,45 @@ proc bindingRows*(name = ""): JsonNode =
         raise newException(ValueError, "ports.invalid_binding")
   if not found: raise newException(ValueError, "environment.not_found")
 
+proc allocationConflicts(rows: JsonNode): JsonNode =
+  result = newJArray()
+  var names: HashSet[string]
+  var owners: Table[int, string]
+  for row in rows:
+    let name = row["name"].getStr
+    if names.containsOrIncl(name):
+      result.add(%*{"name": name, "reason": "duplicate_name"})
+    var conflicts: HashSet[string]
+    for spec in standardProxies(row["ssh_port"].getInt):
+      let owner = owners.mgetOrPut(spec.host, name)
+      if owner != name and not conflicts.containsOrIncl(owner):
+        result.add(%*{"name": name, "reason": "overlap", "other": owner, "port": spec.host})
+
+func matchesPort(address: string, port: int): bool =
+  address.startsWith("tcp:") and address.endsWith(":" & $port)
+
+proc checkDevices(issues, instance, row: JsonNode) =
+  # Local devices alone cannot tell us whether a profile provides a proxy.
+  let name = row["name"].getStr
+  let expanded = instance{"expanded_devices"}
+  if expanded.isNil or expanded.kind != JObject:
+    issues.add(%*{"name": name, "reason": "metadata_unavailable"})
+    return
+  for spec in standardProxies(row["ssh_port"].getInt):
+    let proxy = expanded{spec.name}
+    if proxy.isNil:
+      issues.add(%*{"name": name, "device": spec.name, "reason": "missing_proxy"})
+    elif proxy{"type"}.getStr != "proxy" or proxy{"bind"}.getStr("host") != "host" or
+        not matchesPort(proxy{"listen"}.getStr, spec.host) or
+        not matchesPort(proxy{"connect"}.getStr, spec.guest):
+      issues.add(%*{"name": name, "device": spec.name, "reason": "invalid_proxy"})
+  for spec in HostMounts:
+    let disk = expanded{spec.name}
+    if disk.isNil: continue
+    if disk{"type"}.getStr != "disk" or disk{"path"}.getStr != spec.guest or
+        (spec.readOnly and disk{"readonly"}.getStr.toLowerAscii notin ["true", "1", "yes", "on"]):
+      issues.add(%*{"name": name, "device": spec.name, "reason": "invalid_mount"})
+
 proc doctorResult*(): JsonNode =
   var checks = newJArray()
   let installed = findExe("incus").len > 0
@@ -133,14 +173,20 @@ proc doctorResult*(): JsonNode =
   var healthy = installed
   if installed:
     try:
-      let instances = queryStatuses()
-      checks.add(%*{"id": "incus.connection", "ok": true, "instance_count": instances.count})
-      let allocations = portRows(instances.byName)
+      let instances = queryInventory()
+      checks.add(%*{"id": "incus.connection", "ok": true, "instance_count": instances.len})
+      let allocations = portRows(instances)
+      let conflicts = allocationConflicts(allocations)
       var stale = newJArray()
+      let issues = newJArray()
       for item in allocations:
-        if item["status"].getStr() == "Missing": stale.add(item["name"])
+        let instance = instances.getOrDefault(ContainerPrefix & item["name"].getStr)
+        if instance.isNil: stale.add(item["name"])
+        else: checkDevices(issues, instance, item)
       checks.add(%*{"id": "ports.allocations", "ok": stale.len == 0, "missing_instances": stale})
-      if stale.len > 0: healthy = false
+      checks.add(%*{"id": "ports.conflicts", "ok": conflicts.len == 0, "issues": conflicts})
+      checks.add(%*{"id": "devices.standard", "ok": issues.len == 0, "issues": issues})
+      healthy = stale.len == 0 and conflicts.len == 0 and issues.len == 0
     except CatchableError:
       checks.add(%*{"id": "incus.metadata_and_ports", "ok": false})
       healthy = false

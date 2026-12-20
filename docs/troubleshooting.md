@@ -31,8 +31,18 @@ report=$(ocdev doctor --json) && printf '%s\n' "$report" | jq -e '.ok == true'
 | `incus.executable` fails | Make sure that the `incus` client is on this user's `PATH`. |
 | `incus.connection` succeeds | `instance_count` includes other instances visible in the selected project. |
 | `ports.allocations` fails | Compare `missing_instances` with `incus list` for the selected remote and project. A local port reservation can outlast an instance. |
+| `ports.conflicts` fails | Look in `issues` for a repeated name (`duplicate_name`) or two reservations that share a port (`overlap`). Compare both names and the reported port with `ocdev ports --json`. |
+| `devices.standard` reports `missing_proxy` or `invalid_proxy` | Compare the named proxy's `listen`, `connect` and `bind` settings with the reserved ports. SSH should forward to guest port 22. Service ports should forward to the same number in the guest. |
+| `devices.standard` reports `invalid_mount` | Compare the device type and guest path with the [host file guide](commands.md#host-files). The SSH and Git configuration mounts must be read-only. Optional mounts may be absent. |
+| `devices.standard` reports `metadata_unavailable` | Incus did not return usable device details. Inspect the instance and its profiles before assuming a device is missing. |
 | `incus.metadata_and_ports` fails | Run `incus list` and `ocdev ports --json` separately. This helps distinguish an Incus error from an invalid local record. |
-| Every row says `DELETED` | If an Incus query fails, the table can show this result. Read the JSON output before you act. |
+| `ports` shows `UNKNOWN` | The lookup failed or returned invalid data. Check `incus list` and retry. The displayed ports come from local reservations. |
+| `ports` shows `DELETED` | The selected Incus project did not list this instance. Verify the remote, project and account before you change the reservation. |
+
+For example, `incus config show ocdev-demo --expanded` shows the devices
+for `demo`, including those from profiles. Keep that output private.
+The doctor checks devices for environments with local reservations.
+It does not check whether a service inside a guest is accepting connections.
 
 Do not delete an instance or release a port based on this table alone.
 If you use a different remote, project or host account, an existing
@@ -65,8 +75,8 @@ The `exec` command takes the name directly, as in `ocdev exec demo -- pwd`.
 | Symptom | What to do |
 | --- | --- |
 | Unexpected clone or invalid configuration | Review `~/.ocdev/config.json` and [how ocdev chooses a source](commands.md#choose-a-source). `--fresh` ignores a valid clone default. If the configuration is invalid, you still need to correct it. |
-| Image alias unavailable | Run `incus image info images:ubuntu/25.10` or use the alias in your configuration. Set `base_image` to an available Ubuntu image. |
-| Network or package installation failed | Before it installs packages, ocdev runs `ping` against `archive.ubuntu.com`. Make sure that the image includes `ping`. The guest must resolve names, send ICMP requests and reach package repositories. |
+| Image alias unavailable | Run `incus image info images:ubuntu/26.04` or use the alias in your configuration. Set `base_image` to an available Ubuntu image. |
+| Network or package installation failed | ocdev retries the package repositories while the network starts. Check guest DNS and repository access. On Ubuntu 26.04, enable `universe` for `docker.io` and `docker-compose-v2`. |
 | Fast clone unavailable | Run `incus storage list`. Find the pool for the source's root disk. If it uses `dir`, choose a source on a copy-on-write pool. |
 | A port reservation already exists | Compare the reservation with the instance and any creation in progress. A concurrent or failed operation can still hold the reservation. |
 | A custom post-create script failed | ocdev keeps the environment and its ports. Use `ocdev shell --name=demo` to inspect the guest. If the script fails during execution, it stays at `/tmp/ocdev-post-create.sh` in the guest. |
@@ -106,13 +116,21 @@ Run `ocdev bindings --json` to see dynamic bindings, even on stopped
 instances. To see the separate SSH and service ports, run
 `ocdev ports --json`.
 
-If `rebind` fails, the original owner can lose its binding. Run
-`ocdev bind --name=demo --list` for each environment. Replace the example
-name with the old and new names in turn.
+After a failed `rebind`, read the message or the JSON `error.code`.
+The command returns a failure even if it recovers the original proxy.
 
-If you cannot identify the original owner and mapping, leave the port
-alone. Otherwise, make sure that the port is free. Restore only the
-original mapping with [`bind`](commands.md#reach-an-app-from-the-host).
+| Result | What to do |
+| --- | --- |
+| `ports.rebind_unchanged` | The original mapping is still in place. Check why Incus refused the move. |
+| `ports.rebind_restored` | ocdev restored and verified the original settings. Check the target before you retry. |
+| `ports.rebind_unresolved` | ocdev could not verify the final mapping. Inspect both instances and the host listener before making changes. |
+
+Compare `ocdev inspect NAME --json` and `ocdev bind --name=NAME --list`
+for the old and new names. Check custom and inherited proxies in Incus too.
+If an instance ID changed or another device claims the port, leave that
+device alone. Restore the original settings manually only after you confirm
+the owner and the port is free. A plain `bind` recreates the port numbers
+and can omit custom proxy settings.
 
 If the host uses UFW, run `sudo ufw status numbered` to see the active
 rules. Compare them with the listening ports and intended interfaces.
@@ -121,25 +139,23 @@ keep an administrative connection open.
 
 ## After an export
 
-During export, ocdev temporarily removes known mounts and the SSH and
-service proxies. Even after it writes the archive, ocdev can fail to
-restore a device. For a planned export, run these commands on the host
-before and after the export.
+ocdev keeps the original environment's devices attached. It uses a stopped
+temporary copy and publishes the archive only after it cleans up that copy.
+If export fails, check the following before you retry.
 
-```sh
-ocdev inspect demo --json
-ocdev ssh --name=demo
-ocdev bindings --json
-incus config device show ocdev-demo
-```
+- Check free space in the Incus pool and in the output directory. Choose
+  a new filename on a filesystem that supports hard links. ocdev leaves
+  existing files and symlinks alone.
+- If a standard device remains on the copy, check whether a profile
+  supplies it. Avoid editing shared profiles to make an export work.
+- If cleanup fails or ocdev loses track of the copy, inspect the reported
+  instance, its UUID and the Incus operation history. A `tmp-ocdev-` name
+  alone does not establish ownership. Never remove an instance you cannot
+  positively identify.
 
-Compare the two Incus device lists. Local port assignments alone cannot
-tell you whether a listener returned. Compare the instance UUID, device
-names, mount sources, permissions, proxy addresses and destinations
-in the guest. Keep the output private because it can contain host paths.
-
-If anything differs, keep the original configuration for recovery.
-Do not repeat the export or move ports to try to fix the problem.
+The archive has the temporary copy's identity. Import it under a new name
+and check `ocdev inspect restored --json` and `ocdev ssh --name=restored`
+before using it.
 
 ## Where local state lives
 

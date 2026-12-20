@@ -1,7 +1,6 @@
-# Shared by the two opt-in tests. Use an exclusive, disposable Incus project.
+# Shared by the opt-in tests. Use an exclusive, disposable Incus server.
 set -euo pipefail
 [[ ${OCDEV_LIVE_TESTS:-} == 1 ]] || { echo 'Live tests are disabled' >&2; exit 1; }
-: "${OCDEV_TEST_RECIPE:?Set a trusted disposable test recipe}"
 : "${OCDEV_TEST_TARGET:?Set the dedicated test remote:project}"
 : "${OCDEV_TEST_INCUS_CONF:?Set the absolute path to the dedicated Incus client configuration}"
 [[ $OCDEV_TEST_INCUS_CONF == /* && -f $OCDEV_TEST_INCUS_CONF/config.yml ]] || exit 1
@@ -13,6 +12,7 @@ name="smoke-$$-$RANDOM-$RANDOM"
 project=${OCDEV_TEST_TARGET#*:}
 uuid=
 baseline=
+fresh=false
 
 check_target() {
   local remote current
@@ -24,16 +24,25 @@ check_target() {
 }
 
 inventory() {
-  incus list --format=json | jq -ceS '
+  local args=()
+  if $fresh; then args+=(--all-projects); fi
+  incus list "${args[@]}" --format=json | jq -ceS '
     if type != "array" then error("missing inventory") else
-      map({name,status,uuid:.config["volatile.uuid"],devices:.expanded_devices}) | sort_by(.name)
+      map({name,project,status,uuid:.config["volatile.uuid"],devices:.expanded_devices}) | sort_by(.name)
     end'
 }
 
 # Require both the original source inventory and a matching pinned destination.
 check_owned() {
-  check_target && [[ -n $uuid ]] &&
-    inventory | jq -e --argjson before "$baseline" --arg n "ocdev-$name" --arg id "$uuid" '
+  check_target && [[ -n $uuid ]] || return 1
+  if $fresh; then
+    [[ $(fresh_uuid) == "$uuid" ]] || return 1
+    "$binary" inspect "$name" --json | jq -e --arg id "$uuid" --arg n "$name" --argjson port "$port" '
+      .name == $n and .instance == ("ocdev-" + $n) and .uuid == $id and .ssh_port == $port' >/dev/null || return 1
+    # A bare return in the EXIT trap can inherit the script's original status.
+    return 0
+  fi
+  inventory | jq -e --argjson before "$baseline" --arg n "ocdev-$name" --arg id "$uuid" '
       (map(select(.name != $n)) == $before) and
       (map(select(.name == $n) | .uuid) == [$id])' >/dev/null &&
     "$binary" inspect "$name" --json | jq -e --arg id "$uuid" '
@@ -46,28 +55,38 @@ owned() {
 }
 
 finish_live() {
-  local rc=$? after
+  local rc=$? after failed=false
   trap - EXIT
   if [[ -n $uuid ]]; then
     if ! owned delete "$name" --json; then
-      echo "Cleanup refused or failed for $name. Inspect $OCDEV_TEST_TARGET and $test_home" >&2
-      exit 1
+      echo "Cleanup refused or failed for $name on $OCDEV_TEST_TARGET" >&2
+      failed=true
     fi
   fi
   if [[ -n $baseline ]] && ! { check_target && after=$(inventory) && [[ $after == "$baseline" ]]; }; then
-    echo "Unexpected final inventory on $OCDEV_TEST_TARGET. Inspect $name and $test_home" >&2
-    exit 1
+    echo "Unexpected final inventory on $OCDEV_TEST_TARGET" >&2
+    failed=true
   fi
-  rm -rf -- "$test_home"
+  if $failed; then
+    echo "Inspect $name and $test_home before any manual cleanup" >&2
+    if (( rc == 0 )); then rc=1; fi
+  else
+    rm -rf -- "$test_home"
+  fi
   exit "$rc"
 }
 
-start_live() {
+begin_live() {
   test_home=$(mktemp -d)
   export HOME="$test_home"
   trap finish_live EXIT
   check_target || { echo "Refusing an unverified Incus test project" >&2; exit 1; }
   baseline=$(inventory)
+}
+
+start_live() {
+  : "${OCDEV_TEST_RECIPE:?Set a trusted disposable test recipe}"
+  begin_live
   local source snapshot created
   "$binary" recipe validate "$OCDEV_TEST_RECIPE" --json
   snapshot=$("$binary" create "$name" --recipe "$OCDEV_TEST_RECIPE" --dry-run --json |

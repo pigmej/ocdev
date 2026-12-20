@@ -158,25 +158,7 @@ proc rebindResult(o: Options): JsonNode =
   if not o.has("name"): position.delete(0)
   if (o.has("port") and position.len != 0) or (not o.has("port") and position.len != 1): invalid()
   let port = if o.has("port"): o.value("port") else: position[0]
-  let parsed = parsePortArg(port)
-  if not parsed.valid: invalid("port.invalid")
-  proc owner(): string =
-    for row in bindingRows():
-      if row["host_port"].getInt == parsed.hostPort:
-        if result.len > 0: invalid("ports.ambiguous_owner")
-        result = row["name"].getStr
-  let before = owner()
-  let related = if before.len == 0: @[] else: @[before]
-  trackOperation(name, "rebind", proc(): JsonNode =
-    # Fail rather than switching to a newly discovered, unlocked owner.
-    if owner() != before: invalid("ports.owner_changed")
-    let fullOwner = if before.len == 0: "" else: ContainerPrefix & before
-    let code = if o.has("json"):
-                 captureLegacy(proc(): int = cmdRebindFrom(name, port, fullOwner))
-               else: cmdRebindFrom(name, port, fullOwner)
-    requireSuccess(code)
-    %*{"name": name, "action": "rebind", "status": "completed",
-       "host_port": parsed.hostPort, "container_port": parsed.containerPort}, related)
+  rebindCommand(name, port, o.has("json"))
 
 proc legacyResult(command: string, o: Options): JsonNode =
   if command == "rebind": return rebindResult(o)
@@ -373,7 +355,8 @@ proc dispatchExtended*(args: seq[string]): tuple[handled: bool, code: int] =
     if e of EngineError:
       let engineError = cast[ref EngineError](e)
       error["error"]["code"] = %engineError.code
-      error["error"]["operationId"] = %engineError.operationId
+      if engineError.operationId.len > 0: error["error"]["operationId"] = %engineError.operationId
+      if e of PublicOperationError: error["error"]["message"] = %e.msg
     if jsonMode: stderr.writeLine($error)
     else: stderr.writeLine("Error: " & e.msg)
     let exitCode = if e of EngineError: max(1, cast[ref EngineError](e).exitCode) else: 1
